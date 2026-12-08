@@ -486,3 +486,39 @@ def test_manual_is_offered_in_the_options_not_only_at_setup():
     assert len(fields) >= 5, fields
     assert not fields - set(labels), f"no label for {sorted(fields - set(labels))}"
 
+
+def test_reauth_reprovisions_missing_legacy_credentials():
+    cf, flow = _flow()
+    entry = _Entry(email=EMAIL)
+    del entry.data["device_id"]
+    flow._reauth_entry = entry
+    flow._email, flow._user_id, flow._cidpsso_token = EMAIL, USER_ID, "new-tok"
+    flow._idfa, flow._idfv = "A", "V"
+    cf.geely_api.provision_user_cert = lambda **kw: None
+    res = asyncio.run(flow._finish_with_vehicle(_vehicle()))
+    assert res["type"] == "abort" and res["reason"] == "reauth_successful"
+    assert entry.data["device_id"]
+
+    # Provisioning failure during reauth aborts cleanly with cert_failed.
+    del entry.data["device_id"]
+    cf.geely_api.provision_user_cert = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    res = asyncio.run(flow._finish_with_vehicle(_vehicle()))
+    assert res["type"] == "abort" and res["reason"] == "cert_failed"
+
+
+def test_reconfigure_entry_routes_to_legacy_and_handles_missing_entry():
+    cf, flow = _flow()
+    entry = _Entry(email=EMAIL)
+    flow.context = {"entry_id": "e1"}
+    flow.hass.config_entries.async_get_entry = lambda eid: entry if eid == "e1" else None
+    res = asyncio.run(flow.async_step_reconfigure(None))
+    assert res["type"] == "form" and res["step_id"] == "user"
+    assert flow._reauth_entry is entry
+
+    flow.context = {"entry_id": "missing"}
+    flow._reauth_entry = None
+    res = asyncio.run(flow.async_step_reconfigure(None))
+    assert res["type"] == "form" and res["step_id"] == "user"
+    assert flow._reauth_entry is None
+
+

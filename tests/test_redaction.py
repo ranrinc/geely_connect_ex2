@@ -342,3 +342,10 @@ def test_whatever_the_literal_list_names_the_first_pass_masks_as_well():
     out = api.redact({k: _MARK for k in names})
     for k in sorted(names):
         assert _MARK not in str(out[k]), f"{k} is on diagnostics._REDACT only"
+
+
+def test_hide_values_handles_non_latin1_strings():
+    got = api.hide_values("rejected owner+测试@example.com", ("owner+测试@example.com",))
+    assert "测试" not in got
+    assert "owner+" not in got
+

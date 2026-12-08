@@ -885,3 +885,15 @@ def test_every_other_binary_sensor_still_treats_unknown_as_off():
     assert bs.GeelyBinarySensor(C(), FAKE_VIN, "Geely", *spec).is_on is False
 
 
+def test_time_entities_skip_when_charge_server_is_not_served():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+
+    class _NoChargeServerApi:
+        serves_charge_server = False
+
+    got = _build_all(api=_NoChargeServerApi())
+    assert got["time"] == []
+
+
+

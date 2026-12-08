@@ -1858,6 +1858,8 @@ def test_removal_of_absent_key_directory_stays_quiet():
             asyncio.run(m.async_remove_entry(hass, entry))
         assert not info.called
         assert not warning.called
+        assert load("helpers").legacy_material_dirs(
+            hass, {"vin": FAKE_VIN}, existing_only=True) == []
 
 
 def test_unsafe_storage_references_are_never_retained_or_deleted():

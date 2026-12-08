@@ -96,11 +96,6 @@ def _valid_vin(vin: Any) -> bool:
     return isinstance(vin, str) and bool(_VIN_RE.match(vin))
 
 
-def _normalized_vin(vin: Any) -> Any:
-    """Compare valid identifiers case-insensitively without sanitizing bad input."""
-    return vin.upper() if _valid_vin(vin) else vin
-
-
 def _valid_user_id(uid: Any) -> bool:
     return isinstance(uid, str) and bool(_USER_ID_RE.match(uid))
 
@@ -186,7 +181,6 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._offered: dict[str, dict] = {}
         self._idfa: str | None = None
         self._idfv: str | None = None
-        self._platform_default: str | None = None
         # Set when this flow is a re-auth. We update the existing entry's
         # token instead of creating a new one in that case.
         self._reauth_entry: config_entries.ConfigEntry | None = None
@@ -216,20 +210,6 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """HA entry point for a brand-new entry."""
         return await self.async_step_legacy(user_input)
-
-    async def async_step_platform(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Backend picker (Reconfigure)."""
-        if user_input is not None:
-            return await self.async_step_legacy()
-        return self.async_show_form(
-            step_id="platform",
-            data_schema=vol.Schema({
-                vol.Required(
-                    CONF_PLATFORM,
-                    default=self._platform_default or DEFAULT_PLATFORM,
-                ): vol.In(PLATFORM_LABELS),
-            }),
-        )
 
     # ---- Step 1 (legacy): email + send OTP ----
 
@@ -617,8 +597,7 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if entry is None:
             return await self.async_step_user()
         self._reauth_entry = entry
-        self._platform_default = entry.data.get(CONF_PLATFORM, DEFAULT_PLATFORM)
-        return await self.async_step_platform(user_input)
+        return await self.async_step_legacy(user_input)
 
     @staticmethod
     @callback
