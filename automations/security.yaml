@@ -18,7 +18,7 @@
 #   Reload with Developer tools > YAML > Automations, or restart HA.
 #
 # BEFORE IT WILL WORK - SEARCH AND REPLACE THESE THREE PLACEHOLDERS
-#   1. my_geely_ex5              -> your car's entity slug. Find it under
+#   1. my_geely_ex2              -> your car's entity slug. Find it under
 #                                   Settings > Devices > your Geely > any
 #                                   entity, e.g. sensor.ex5_2024_battery
 #                                   means the slug is ex5_2024.
@@ -56,12 +56,12 @@
   triggers:
     - trigger: state
       entity_id:
-        - binary_sensor.my_geely_ex5_door_driver
-        - binary_sensor.my_geely_ex5_door_passenger
-        - binary_sensor.my_geely_ex5_door_rear_left
-        - binary_sensor.my_geely_ex5_door_rear_right
-        - binary_sensor.my_geely_ex5_trunk
-        - binary_sensor.my_geely_ex5_hood
+        - binary_sensor.my_geely_ex2_door_driver
+        - binary_sensor.my_geely_ex2_door_passenger
+        - binary_sensor.my_geely_ex2_door_rear_left
+        - binary_sensor.my_geely_ex2_door_rear_right
+        - binary_sensor.my_geely_ex2_trunk
+        - binary_sensor.my_geely_ex2_hood
       to: "on"
       # TUNE: how long something may stay open before you get pinged.
       for:
@@ -100,7 +100,7 @@
     # "for:" timer, so the alert could never fire. The grace period is done
     # with a delay in the actions instead, where the state is re-read live.
     - trigger: state
-      entity_id: device_tracker.my_geely_ex5_location
+      entity_id: device_tracker.my_geely_ex2_location
       from: "home"
       not_to:
         - unknown
@@ -108,7 +108,7 @@
       id: left_home
     # Or it was already away and got unlocked and stayed unlocked.
     - trigger: state
-      entity_id: lock.my_geely_ex5_doors
+      entity_id: lock.my_geely_ex2_doors
       to: "unlocked"
       for:
         minutes: 5
@@ -122,25 +122,25 @@
         - delay:
             minutes: 3
     - condition: state
-      entity_id: lock.my_geely_ex5_doors
+      entity_id: lock.my_geely_ex2_doors
       state: "unlocked"
     # Must be a real zone reading, and not home.
     - condition: template
       value_template: >-
-        {{ states('device_tracker.my_geely_ex5_location')
+        {{ states('device_tracker.my_geely_ex2_location')
         not in ['home', 'unknown', 'unavailable', 'none', 'None'] }}
     - action: notify.mobile_app_your_phone
       data:
         title: "Geely EX5 - unlocked away from home"
         message: >-
           The car is unlocked at
-          {{ states('device_tracker.my_geely_ex5_location')
+          {{ states('device_tracker.my_geely_ex2_location')
           | replace('not_home', 'a location outside your zones') }}.
     # OPTIONAL: uncomment to lock it automatically instead of only nagging.
     # Only do this if you are happy for HA to lock the car unattended.
     # - action: lock.lock
     #   target:
-    #     entity_id: lock.my_geely_ex5_doors
+    #     entity_id: lock.my_geely_ex2_doors
 
 # -----------------------------------------------------------------------------
 # 3a. Windows or sunroof left open when leaving home.
@@ -155,7 +155,7 @@
     # Same reasoning as above: no "for:" on a device_tracker trigger, the
     # settling time is a delay in the actions.
     - trigger: state
-      entity_id: device_tracker.my_geely_ex5_location
+      entity_id: device_tracker.my_geely_ex2_location
       from: "home"
       not_to:
         - unknown
@@ -166,25 +166,25 @@
         minutes: 2
     - condition: template
       value_template: >-
-        {{ states('device_tracker.my_geely_ex5_location')
+        {{ states('device_tracker.my_geely_ex2_location')
         not in ['home', 'unknown', 'unavailable', 'none', 'None'] }}
     - condition: or
       conditions:
         - condition: state
-          entity_id: cover.my_geely_ex5_all_windows
+          entity_id: cover.my_geely_ex2_all_windows
           state: "open"
         - condition: state
-          entity_id: cover.my_geely_ex5_sunroof
+          entity_id: cover.my_geely_ex2_sunroof
           state: "open"
     - action: notify.mobile_app_your_phone
       data:
         title: "Geely EX5 - open while away"
         message: |-
           {%- set ns = namespace(items=[]) -%}
-          {%- if is_state('cover.my_geely_ex5_all_windows', 'open') -%}
+          {%- if is_state('cover.my_geely_ex2_all_windows', 'open') -%}
           {%- set ns.items = ns.items + ['windows'] -%}
           {%- endif -%}
-          {%- if is_state('cover.my_geely_ex5_sunroof', 'open') -%}
+          {%- if is_state('cover.my_geely_ex2_sunroof', 'open') -%}
           {%- set ns.items = ns.items + ['sunroof'] -%}
           {%- endif -%}
           You left home with the {{ ns.items | join(' and the ') }} open.
@@ -216,10 +216,10 @@
     - condition: or
       conditions:
         - condition: state
-          entity_id: cover.my_geely_ex5_all_windows
+          entity_id: cover.my_geely_ex2_all_windows
           state: "open"
         - condition: state
-          entity_id: cover.my_geely_ex5_sunroof
+          entity_id: cover.my_geely_ex2_sunroof
           state: "open"
     - condition: not
       conditions:
@@ -259,10 +259,10 @@
         title: "Geely EX5 - rain coming, car is open"
         message: |-
           {%- set ns = namespace(items=[]) -%}
-          {%- if is_state('cover.my_geely_ex5_all_windows', 'open') -%}
+          {%- if is_state('cover.my_geely_ex2_all_windows', 'open') -%}
           {%- set ns.items = ns.items + ['windows are'] -%}
           {%- endif -%}
-          {%- if is_state('cover.my_geely_ex5_sunroof', 'open') -%}
+          {%- if is_state('cover.my_geely_ex2_sunroof', 'open') -%}
           {%- set ns.items = ns.items + ['sunroof is'] -%}
           {%- endif -%}
           Rain is forecast in the next few hours and the {{ ns.items | join(' open, the ') }} open.
@@ -275,8 +275,8 @@
     # - action: cover.close_cover
     #   target:
     #     entity_id:
-    #       - cover.my_geely_ex5_all_windows
-    #       - cover.my_geely_ex5_sunroof
+    #       - cover.my_geely_ex2_all_windows
+    #       - cover.my_geely_ex2_sunroof
 
 # -----------------------------------------------------------------------------
 # 4. Nightly bedtime check - is the car locked and shut?
@@ -309,7 +309,7 @@
     # Remember the current poll timestamp before asking for a new one, so we
     # can tell a genuinely fresh reading from the one we already had.
     - variables:
-        poll_before: "{{ states('sensor.my_geely_ex5_last_updated') }}"
+        poll_before: "{{ states('sensor.my_geely_ex2_last_updated') }}"
     # Wake the car so the report is based on fresh data. Remove these three
     # steps (the variables above, the button press and the wait below) if you
     # would rather not poll the car at night. continue_on_error keeps the
@@ -317,17 +317,17 @@
     - action: button.press
       continue_on_error: true
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
     # Wait for the poll timestamp to actually change instead of guessing at a
     # delay, so the report is never built from the pre-refresh reading.
     - wait_template: >-
         {% if age_check %}
-        {% set reported = as_timestamp(states('sensor.my_geely_ex5_car_reported_at'), 0) %}
+        {% set reported = as_timestamp(states('sensor.my_geely_ex2_car_reported_at'), 0) %}
         {{ reported > 0
            and 0 <= as_timestamp(now()) - reported <= report_max_age_seconds | int(0) }}
         {% else %}
-        {{ states('sensor.my_geely_ex5_last_updated') not in ['unknown', 'unavailable']
-        and states('sensor.my_geely_ex5_last_updated') != poll_before }}
+        {{ states('sensor.my_geely_ex2_last_updated') not in ['unknown', 'unavailable']
+        and states('sensor.my_geely_ex2_last_updated') != poll_before }}
         {% endif %}
       timeout:
         seconds: 120
@@ -337,11 +337,11 @@
     # condition if you would rather be told the car was unreachable at bedtime.
     - condition: template
       value_template: >-
-        {{ states('lock.my_geely_ex5_doors') not in ['unknown', 'unavailable'] }}
+        {{ states('lock.my_geely_ex2_doors') not in ['unknown', 'unavailable'] }}
     - variables:
         # Always true with the age check off. A future time is not recent.
         fresh_report: >-
-          {% set reported = as_timestamp(states('sensor.my_geely_ex5_car_reported_at'), 0) %}
+          {% set reported = as_timestamp(states('sensor.my_geely_ex2_car_reported_at'), 0) %}
           {{ not age_check
              or (reported > 0
                  and 0 <= as_timestamp(now()) - reported <= report_max_age_seconds | int(0)) }}
@@ -349,25 +349,25 @@
         problems: |-
           {%- set ns = namespace(items=[]) -%}
           {%- set openings = [
-                'binary_sensor.my_geely_ex5_door_driver',
-                'binary_sensor.my_geely_ex5_door_passenger',
-                'binary_sensor.my_geely_ex5_door_rear_left',
-                'binary_sensor.my_geely_ex5_door_rear_right',
-                'binary_sensor.my_geely_ex5_trunk',
-                'binary_sensor.my_geely_ex5_hood'
+                'binary_sensor.my_geely_ex2_door_driver',
+                'binary_sensor.my_geely_ex2_door_passenger',
+                'binary_sensor.my_geely_ex2_door_rear_left',
+                'binary_sensor.my_geely_ex2_door_rear_right',
+                'binary_sensor.my_geely_ex2_trunk',
+                'binary_sensor.my_geely_ex2_hood'
               ] -%}
           {%- for e in openings -%}
           {%- if is_state(e, 'on') -%}
           {%- set ns.items = ns.items + [(state_attr(e, 'friendly_name') or e) ~ ' is open'] -%}
           {%- endif -%}
           {%- endfor -%}
-          {%- if is_state('cover.my_geely_ex5_all_windows', 'open') -%}
+          {%- if is_state('cover.my_geely_ex2_all_windows', 'open') -%}
           {%- set ns.items = ns.items + ['the windows are open'] -%}
           {%- endif -%}
-          {%- if is_state('cover.my_geely_ex5_sunroof', 'open') -%}
+          {%- if is_state('cover.my_geely_ex2_sunroof', 'open') -%}
           {%- set ns.items = ns.items + ['the sunroof is open'] -%}
           {%- endif -%}
-          {%- if is_state('lock.my_geely_ex5_doors', 'unlocked') -%}
+          {%- if is_state('lock.my_geely_ex2_doors', 'unlocked') -%}
           {%- set ns.items = ns.items + ['the doors are unlocked'] -%}
           {%- endif -%}
           {{ ns.items | join(', ') }}
@@ -379,15 +379,15 @@
         unchecked: |-
           {%- set ns = namespace(items=[]) -%}
           {%- set watched = [
-                'lock.my_geely_ex5_doors',
-                'binary_sensor.my_geely_ex5_door_driver',
-                'binary_sensor.my_geely_ex5_door_passenger',
-                'binary_sensor.my_geely_ex5_door_rear_left',
-                'binary_sensor.my_geely_ex5_door_rear_right',
-                'binary_sensor.my_geely_ex5_trunk',
-                'binary_sensor.my_geely_ex5_hood',
-                'cover.my_geely_ex5_all_windows',
-                'cover.my_geely_ex5_sunroof'
+                'lock.my_geely_ex2_doors',
+                'binary_sensor.my_geely_ex2_door_driver',
+                'binary_sensor.my_geely_ex2_door_passenger',
+                'binary_sensor.my_geely_ex2_door_rear_left',
+                'binary_sensor.my_geely_ex2_door_rear_right',
+                'binary_sensor.my_geely_ex2_trunk',
+                'binary_sensor.my_geely_ex2_hood',
+                'cover.my_geely_ex2_all_windows',
+                'cover.my_geely_ex2_sunroof'
               ] -%}
           {%- for e in watched -%}
           {%- if states(e) in ['unknown', 'unavailable'] -%}
@@ -414,5 +414,5 @@
           {{ ' ' if problems | trim | length > 0 else '' }}No reading from the car for: {{ unchecked | trim }}.
           {%- endif -%}
           {%- if age_check %}
-          Car report: {{ states('sensor.my_geely_ex5_car_reported_at') }}; cloud contact: {{ states('sensor.my_geely_ex5_last_updated') }}.
+          Car report: {{ states('sensor.my_geely_ex2_car_reported_at') }}; cloud contact: {{ states('sensor.my_geely_ex2_last_updated') }}.
           {%- endif -%}

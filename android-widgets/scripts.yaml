@@ -18,7 +18,7 @@
 #    "Edit in YAML" and paste one block.
 #
 #  BEFORE YOU SAVE
-#    Search-replace  my_geely_ex5  with your own entity suffix (Settings
+#    Search-replace  my_geely_ex2  with your own entity suffix (Settings
 #    -> Devices & Services -> Geely Connect -> your car).
 #
 #  THEN, ON YOUR PHONE
@@ -36,14 +36,14 @@ geely_lock:
   sequence:
     - action: lock.lock
       target:
-        entity_id: lock.my_geely_ex5_doors
+        entity_id: lock.my_geely_ex2_doors
     # The car answers the gateway before it answers the lock, so give it
     # a moment and then pull fresh state rather than leaving the widget
     # showing the old one.
     - delay: "00:00:08"
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
 
 geely_unlock:
   alias: Geely - Unlock
@@ -52,11 +52,11 @@ geely_unlock:
   sequence:
     - action: lock.unlock
       target:
-        entity_id: lock.my_geely_ex5_doors
+        entity_id: lock.my_geely_ex2_doors
     - delay: "00:00:08"
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
 
 geely_lock_toggle:
   alias: Geely - Lock or unlock
@@ -69,32 +69,32 @@ geely_lock_toggle:
     - choose:
         - conditions:
             - condition: state
-              entity_id: lock.my_geely_ex5_doors
+              entity_id: lock.my_geely_ex2_doors
               state: locked
           sequence:
             - action: lock.unlock
               target:
-                entity_id: lock.my_geely_ex5_doors
+                entity_id: lock.my_geely_ex2_doors
         - conditions:
             - condition: state
-              entity_id: lock.my_geely_ex5_doors
+              entity_id: lock.my_geely_ex2_doors
               state: unlocked
           sequence:
             - action: lock.lock
               target:
-                entity_id: lock.my_geely_ex5_doors
+                entity_id: lock.my_geely_ex2_doors
       default:
         - action: persistent_notification.create
           data:
             title: Geely
             message: >-
               Lock state is
-              {{ states('lock.my_geely_ex5_doors') }} - not touching it.
+              {{ states('lock.my_geely_ex2_doors') }} - not touching it.
               Refresh the car and try again.
     - delay: "00:00:08"
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
 
 geely_rapid_warm:
   alias: Geely - Rapid warming
@@ -112,13 +112,13 @@ geely_rapid_warm:
     # rapid_warming here would look like it worked and do nothing.
     - action: climate.set_preset_mode
       target:
-        entity_id: climate.my_geely_ex5_climate
+        entity_id: climate.my_geely_ex2_climate
       data:
         preset_mode: Rapid Warming
     - delay: "00:00:08"
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
 
 geely_rapid_cool:
   alias: Geely - Rapid cooling
@@ -127,13 +127,13 @@ geely_rapid_cool:
   sequence:
     - action: climate.set_preset_mode
       target:
-        entity_id: climate.my_geely_ex5_climate
+        entity_id: climate.my_geely_ex2_climate
       data:
         preset_mode: Rapid Cooling
     - delay: "00:00:08"
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
 
 geely_climate_off:
   alias: Geely - Climate off
@@ -142,13 +142,13 @@ geely_climate_off:
   sequence:
     - action: climate.set_hvac_mode
       target:
-        entity_id: climate.my_geely_ex5_climate
+        entity_id: climate.my_geely_ex2_climate
       data:
         hvac_mode: "off"
     - delay: "00:00:08"
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data
 
 geely_find_car:
   alias: Geely - Find car
@@ -157,7 +157,7 @@ geely_find_car:
   sequence:
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_find_car
+        entity_id: button.my_geely_ex2_find_car
 
 geely_refresh:
   alias: Geely - Refresh now
@@ -166,4 +166,4 @@ geely_refresh:
   sequence:
     - action: button.press
       target:
-        entity_id: button.my_geely_ex5_refresh_data
+        entity_id: button.my_geely_ex2_refresh_data

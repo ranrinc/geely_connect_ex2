@@ -11,7 +11,7 @@
  * card at one:
  *
  *   type: custom:geely-card
- *   prefix: my_geely_ex5     # the entity slug, e.g. sensor.<prefix>_battery
+ *   prefix: my_geely_ex2     # the entity slug, e.g. sensor.<prefix>_battery
  *
  * Design language: automotive instrument cluster. A painted generic-EV
  * illustration (drawn inline - no external assets), ultra-light oversized
@@ -273,7 +273,7 @@
       "status.driving_locked": "Driving · actions locked",
       "status.driving_title": "Driving",
       "status.n_openings_open": "{count} opening{plural} open",
-      "status.no_vehicle_body": "No Geely vehicle found. Set <code>prefix:</code> to your entity slug, e.g. <code>my_geely_ex5</code> for <code>sensor.my_geely_ex5_battery</code>.",
+      "status.no_vehicle_body": "No Geely vehicle found. Set <code>prefix:</code> to your entity slug, e.g. <code>my_geely_ex2</code> for <code>sensor.my_geely_ex2_battery</code>.",
       "status.no_vehicle_title": "Geely Connect",
       "status.parked_locked": "Parked · Locked",
       "status.tire_low": "Tire pressure low",
@@ -391,7 +391,7 @@
       "status.driving_locked": "กำลังขับ · คำสั่งถูกล็อก",
       "status.driving_title": "กำลังขับ",
       "status.n_openings_open": "เปิดอยู่ {count} จุด",
-      "status.no_vehicle_body": "ไม่พบรถ Geely ตั้งค่า <code>prefix:</code> เป็นชื่อเอนทิตีของคุณ เช่น <code>my_geely_ex5</code> สำหรับ <code>sensor.my_geely_ex5_battery</code>",
+      "status.no_vehicle_body": "ไม่พบรถ Geely ตั้งค่า <code>prefix:</code> เป็นชื่อเอนทิตีของคุณ เช่น <code>my_geely_ex2</code> สำหรับ <code>sensor.my_geely_ex2_battery</code>",
       "status.no_vehicle_title": "Geely Connect",
       "status.parked_locked": "จอดอยู่ · ล็อกแล้ว",
       "status.tire_low": "ลมยางต่ำ",
@@ -509,7 +509,7 @@
       "status.driving_locked": "In marcia · comandi bloccati",
       "status.driving_title": "In marcia",
       "status.n_openings_open": "Aperture aperte: {count}",
-      "status.no_vehicle_body": "Nessun veicolo Geely trovato. Imposta <code>prefix:</code> con il tuo suffisso entità, es. <code>my_geely_ex5</code> per <code>sensor.my_geely_ex5_battery</code>.",
+      "status.no_vehicle_body": "Nessun veicolo Geely trovato. Imposta <code>prefix:</code> con il tuo suffisso entità, es. <code>my_geely_ex2</code> per <code>sensor.my_geely_ex2_battery</code>.",
       "status.no_vehicle_title": "Geely Connect",
       "status.parked_locked": "Parcheggiata · Bloccata",
       "status.tire_low": "Pressione pneumatici bassa",
@@ -627,7 +627,7 @@
       "status.driving_locked": "В движение · командите са заключени",
       "status.driving_title": "В движение",
       "status.n_openings_open": "Отворени: {count}",
-      "status.no_vehicle_body": "Не е намерен автомобил Geely. Задайте <code>prefix:</code> с идентификатора на обектите си, напр. <code>my_geely_ex5</code> за <code>sensor.my_geely_ex5_battery</code>.",
+      "status.no_vehicle_body": "Не е намерен автомобил Geely. Задайте <code>prefix:</code> с идентификатора на обектите си, напр. <code>my_geely_ex2</code> за <code>sensor.my_geely_ex2_battery</code>.",
       "status.no_vehicle_title": "Geely Connect",
       "status.parked_locked": "Паркирана · Заключена",
       "status.tire_low": "Ниско налягане в гумите",
@@ -3617,7 +3617,7 @@
         ${early ? "" : `<p style="margin-top:8px;font-size:13px">
           ${this._t("status.no_vehicle_body",
             "No Geely vehicle found. Set <code>prefix:</code> to your entity slug, "
-            + "e.g. <code>my_geely_ex5</code> for <code>sensor.my_geely_ex5_battery</code>.")}
+            + "e.g. <code>my_geely_ex2</code> for <code>sensor.my_geely_ex2_battery</code>.")}
         </p>`}</div>`;
     }
   }

@@ -1,11 +1,11 @@
 {#- Geely Connect - home-screen BATTERY widget.
     Paste the whole file into the companion app's Template widget, then
-    search-replace my_geely_ex5 with your own entity suffix.
+    search-replace my_geely_ex2 with your own entity suffix.
     Fits a 2x2 widget at text size 14. -#}
-{%- set batt = 'sensor.my_geely_ex5_battery' -%}
-{%- set rng = 'sensor.my_geely_ex5_electric_range' -%}
-{%- set conn = states('sensor.my_geely_ex5_charger_connection') | lower -%}
-{%- set done = 'sensor.my_geely_ex5_charge_complete' -%}
+{%- set batt = 'sensor.my_geely_ex2_battery' -%}
+{%- set rng = 'sensor.my_geely_ex2_electric_range' -%}
+{%- set conn = states('sensor.my_geely_ex2_charger_connection') | lower -%}
+{%- set done = 'sensor.my_geely_ex2_charge_complete' -%}
 
 {%- if has_value(batt) -%}
   {%- set pct = states(batt) | float(0) | round | int -%}

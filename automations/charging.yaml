@@ -16,7 +16,7 @@
 #     (the editor assigns its own id).
 #
 # BEFORE YOU RELOAD - two search-and-replace passes:
-#   1. my_geely_ex5              -> your car's entity slug. It is the
+#   1. my_geely_ex2              -> your car's entity slug. It is the
 #                                   slugified device name, e.g. a device named
 #                                   "Geely EX5" gives geely_ex5. Check one id
 #                                   in Developer tools > States.
@@ -34,7 +34,7 @@
     rather than because someone unplugged a half-empty pack.
   triggers:
     - trigger: state
-      entity_id: sensor.my_geely_ex5_charger_connection
+      entity_id: sensor.my_geely_ex2_charger_connection
       from: "Charging"
       # Listing the destination states explicitly means an integration
       # hiccup (unavailable/unknown) can never look like a finished charge.
@@ -44,20 +44,20 @@
   conditions:
     # Do not act on a battery reading that has not arrived yet.
     - condition: template
-      value_template: "{{ has_value('sensor.my_geely_ex5_battery') }}"
+      value_template: "{{ has_value('sensor.my_geely_ex2_battery') }}"
     # TUNE: 80 - the level above which a stopped session counts as "done".
     - condition: numeric_state
-      entity_id: sensor.my_geely_ex5_battery
+      entity_id: sensor.my_geely_ex2_battery
       above: 80
   actions:
     - action: notify.mobile_app_your_phone
       data:
         title: "Geely - charging finished"
         message: >-
-          Battery {{ states('sensor.my_geely_ex5_battery') }}%,
-          {{ states('sensor.my_geely_ex5_electric_range') }} km of range.
+          Battery {{ states('sensor.my_geely_ex2_battery') }}%,
+          {{ states('sensor.my_geely_ex2_electric_range') }} km of range.
           Charger is now
-          {{ states('sensor.my_geely_ex5_charger_connection') | lower }}.
+          {{ states('sensor.my_geely_ex2_charger_connection') | lower }}.
   mode: single
 
 - id: geely_charging_almost_done
@@ -73,21 +73,21 @@
     - trigger: template
       value_template: >-
         {% set left = as_timestamp(
-        states('sensor.my_geely_ex5_charge_complete'), 0)
+        states('sensor.my_geely_ex2_charge_complete'), 0)
         - as_timestamp(now()) %}
-        {{ has_value('sensor.my_geely_ex5_charge_complete')
+        {{ has_value('sensor.my_geely_ex2_charge_complete')
         and left > 0 and left <= 600 }}
   conditions:
     # Only while current is still flowing - protects against a stale estimate.
     - condition: state
-      entity_id: sensor.my_geely_ex5_charger_connection
+      entity_id: sensor.my_geely_ex2_charger_connection
       state: "Charging"
     # The estimate drops to unknown the moment time-to-full reaches zero, even
     # though the connection sensor still reads "Charging". Without this the
     # message below could render a 1970 fallback time.
     - condition: template
       value_template: >-
-        {{ has_value('sensor.my_geely_ex5_charge_complete') }}
+        {{ has_value('sensor.my_geely_ex2_charge_complete') }}
     # The estimate can blink to unknown and back near the end of a session,
     # which would re-enter the window and notify twice. One per half hour.
     # "this" is the automation's own state object, so this keeps working when
@@ -109,10 +109,10 @@
       data:
         title: "Geely - almost charged"
         message: >-
-          Battery {{ states('sensor.my_geely_ex5_battery') }}%, done at
-          {{ as_timestamp(states('sensor.my_geely_ex5_charge_complete'), 0)
+          Battery {{ states('sensor.my_geely_ex2_battery') }}%, done at
+          {{ as_timestamp(states('sensor.my_geely_ex2_charge_complete'), 0)
           | timestamp_custom('%H:%M', true) }}
-          ({{ ((as_timestamp(states('sensor.my_geely_ex5_charge_complete'), 0)
+          ({{ ((as_timestamp(states('sensor.my_geely_ex2_charge_complete'), 0)
           - as_timestamp(now())) / 60) | round | int }} min left).
   mode: single
 
@@ -124,7 +124,7 @@
     back from unavailable after a restart or a failed poll.
   triggers:
     - trigger: numeric_state
-      entity_id: sensor.my_geely_ex5_battery
+      entity_id: sensor.my_geely_ex2_battery
       # TUNE: 20 - the level at which you want to be nagged.
       below: 20
       # Must hold for a few minutes so a single odd reading stays silent.
@@ -142,15 +142,15 @@
     - condition: not
       conditions:
         - condition: state
-          entity_id: sensor.my_geely_ex5_charger_connection
+          entity_id: sensor.my_geely_ex2_charger_connection
           state: "Charging"
   actions:
     - action: notify.mobile_app_your_phone
       data:
         title: "Geely - low battery"
         message: >-
-          Battery is down to {{ states('sensor.my_geely_ex5_battery') }}%
-          ({{ states('sensor.my_geely_ex5_electric_range') }} km left).
+          Battery is down to {{ states('sensor.my_geely_ex2_battery') }}%
+          ({{ states('sensor.my_geely_ex2_electric_range') }} km left).
           Time to plug in.
   mode: single
 
@@ -170,7 +170,7 @@
       id: nightly_check
     # Also catch a late arrival, once the car has settled at home.
     - trigger: state
-      entity_id: device_tracker.my_geely_ex5_location
+      entity_id: device_tracker.my_geely_ex2_location
       to: "home"
       for: "00:05:00"
       id: late_arrival
@@ -184,26 +184,26 @@
     # It reads unknown when the car has never reported a position, which this
     # condition rejects.
     - condition: state
-      entity_id: device_tracker.my_geely_ex5_location
+      entity_id: device_tracker.my_geely_ex2_location
       state: "home"
     # "off" = nothing in the socket. If the sensor were unavailable this
     # condition is false, so a dead poll never produces a false alarm.
     - condition: state
-      entity_id: binary_sensor.my_geely_ex5_charger_plug
+      entity_id: binary_sensor.my_geely_ex2_charger_plug
       state: "off"
     - condition: template
-      value_template: "{{ has_value('sensor.my_geely_ex5_battery') }}"
+      value_template: "{{ has_value('sensor.my_geely_ex2_battery') }}"
     # TUNE: 50 - below this, an overnight charge is worth the reminder.
     - condition: numeric_state
-      entity_id: sensor.my_geely_ex5_battery
+      entity_id: sensor.my_geely_ex2_battery
       below: 50
   actions:
     - action: notify.mobile_app_your_phone
       data:
         title: "Geely - not plugged in"
         message: >-
-          The car is home at {{ states('sensor.my_geely_ex5_battery') }}%
-          ({{ states('sensor.my_geely_ex5_electric_range') }} km) and the
+          The car is home at {{ states('sensor.my_geely_ex2_battery') }}%
+          ({{ states('sensor.my_geely_ex2_electric_range') }} km) and the
           cable is not connected.
   mode: single
 
@@ -221,14 +221,14 @@
     you still get a notification that refreshes and clears, without the timer.
   triggers:
     - trigger: state
-      entity_id: sensor.my_geely_ex5_charger_connection
+      entity_id: sensor.my_geely_ex2_charger_connection
     - trigger: state
-      entity_id: sensor.my_geely_ex5_charge_complete
+      entity_id: sensor.my_geely_ex2_charge_complete
     # Drives the "charged" alert off the battery reaching full, held briefly so
     # a single odd reading can't fire it. TUNE: 99.5 catches a 100 that reads a
     # touch under; raise/lower to taste.
     - trigger: numeric_state
-      entity_id: sensor.my_geely_ex5_battery
+      entity_id: sensor.my_geely_ex2_battery
       above: 99.5
       for: "00:00:20"
     # Plugged in but still not charging after a grace period -> wall-switch
@@ -237,7 +237,7 @@
     # the reminder branch fire only off this timer, never the instant you plug
     # in. TUNE: 00:03:00 grace.
     - trigger: state
-      entity_id: sensor.my_geely_ex5_charger_connection
+      entity_id: sensor.my_geely_ex2_charger_connection
       to: "Plugged in"
       for: "00:03:00"
       id: plug_grace
@@ -266,7 +266,7 @@
               data:
                 title: "✅ Charged"
                 message: >-
-                  {{ states('sensor.my_geely_ex5_electric_range') }} km of range.
+                  {{ states('sensor.my_geely_ex2_electric_range') }} km of range.
                 data:
                   tag: geely_charge_done
                   channel: Car charging done
@@ -281,14 +281,14 @@
         # is the figure the car reported at the last poll and does not tick down.
         - conditions:
             - condition: state
-              entity_id: sensor.my_geely_ex5_charger_connection
+              entity_id: sensor.my_geely_ex2_charger_connection
               state: "Charging"
             - condition: template
               value_template: >-
-                {{ has_value('sensor.my_geely_ex5_charge_complete') }}
+                {{ has_value('sensor.my_geely_ex2_charge_complete') }}
             - condition: template
               value_template: >-
-                {{ (states('sensor.my_geely_ex5_battery') | float(0)) < 99.5 }}
+                {{ (states('sensor.my_geely_ex2_battery') | float(0)) < 99.5 }}
           sequence:
             # Charging is under way: retire any wall-switch reminder.
             - action: notify.mobile_app_your_phone
@@ -301,9 +301,9 @@
                 title: "🔌 Charging"
                 message: >-
                   Ready by
-                  {{ as_timestamp(states('sensor.my_geely_ex5_charge_complete'),
+                  {{ as_timestamp(states('sensor.my_geely_ex2_charge_complete'),
                   0) | timestamp_custom('%-I:%M %p', true) }}
-                  · {{ states('sensor.my_geely_ex5_charging_power') }} kW
+                  · {{ states('sensor.my_geely_ex2_charging_power') }} kW
                 data:
                   tag: geely_charging
                   # Android freezes a channel's importance once it is created.
@@ -319,7 +319,7 @@
                   chronometer: true
                   chronometer_countdown: true
                   when: >-
-                    {{ as_timestamp(states('sensor.my_geely_ex5_charge_complete'),
+                    {{ as_timestamp(states('sensor.my_geely_ex2_charge_complete'),
                     0) | int }}
                   # Tapping the notification opens this Lovelace path. Point it
                   # at a view showing the full custom:geely-card and the tap
@@ -336,12 +336,12 @@
             - condition: template
               value_template: >-
                 {{ trigger.entity_id
-                == 'sensor.my_geely_ex5_charger_connection'
+                == 'sensor.my_geely_ex2_charger_connection'
                 and trigger.from_state is not none
                 and trigger.from_state.state == 'Charging' }}
             - condition: template
               value_template: >-
-                {{ (states('sensor.my_geely_ex5_battery') | float(0)) < 99.5 }}
+                {{ (states('sensor.my_geely_ex2_battery') | float(0)) < 99.5 }}
           sequence:
             - action: notify.mobile_app_your_phone
               data:
@@ -353,8 +353,8 @@
                 title: "🔌 Charging stopped"
                 message: >-
                   Stopped at
-                  {{ states('sensor.my_geely_ex5_battery') | float(0) | round | int }}%
-                  · {{ states('sensor.my_geely_ex5_electric_range') }} km
+                  {{ states('sensor.my_geely_ex2_battery') | float(0) | round | int }}%
+                  · {{ states('sensor.my_geely_ex2_electric_range') }} km
                 data:
                   tag: geely_charging
                   channel: Car charging
@@ -373,10 +373,10 @@
             - condition: template
               value_template: "{{ trigger.id == 'plug_grace' }}"
             - condition: state
-              entity_id: sensor.my_geely_ex5_charger_connection
+              entity_id: sensor.my_geely_ex2_charger_connection
               state: "Plugged in"
             - condition: numeric_state
-              entity_id: sensor.my_geely_ex5_battery
+              entity_id: sensor.my_geely_ex2_battery
               below: 95
           sequence:
             - action: notify.mobile_app_your_phone
@@ -384,7 +384,7 @@
                 title: "🔌 Plugged in - not charging"
                 message: >-
                   Check the wall switch - the car isn't charging (battery
-                  {{ states('sensor.my_geely_ex5_battery') | float(0) | round | int }}%).
+                  {{ states('sensor.my_geely_ex2_battery') | float(0) | round | int }}%).
                 data:
                   tag: geely_plug_reminder
                   channel: Car plugged in

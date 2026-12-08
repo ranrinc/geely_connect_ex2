@@ -13,10 +13,10 @@
 #    below -> Save.
 #
 #  BEFORE YOU SAVE
-#    Search-replace  my_geely_ex5  with your own entity suffix.
+#    Search-replace  my_geely_ex2  with your own entity suffix.
 #    Find it in Settings -> Devices & Services -> Geely Connect -> your
-#    car: an id like sensor.my_geely_ex5_battery means the suffix is
-#    my_geely_ex5.
+#    car: an id like sensor.my_geely_ex2_battery means the suffix is
+#    my_geely_ex2.
 #
 #  Entities your car does not report show as "unavailable" - just
 #  delete that tile.
@@ -33,23 +33,23 @@ views:
     max_columns: 3
     badges:
       - type: entity
-        entity: sensor.my_geely_ex5_battery
+        entity: sensor.my_geely_ex2_battery
         color: green
       - type: entity
-        entity: sensor.my_geely_ex5_electric_range
+        entity: sensor.my_geely_ex2_electric_range
         color: blue
       # Hybrid only - a badge whose visibility entity does not exist stays hidden.
       - type: entity
-        entity: sensor.my_geely_ex5_combined_range
+        entity: sensor.my_geely_ex2_combined_range
         color: purple
         visibility:
           - condition: numeric_state
-            entity: sensor.my_geely_ex5_fuel_level
+            entity: sensor.my_geely_ex2_fuel_level
             above: -1
       - type: entity
-        entity: binary_sensor.my_geely_ex5_connected
+        entity: binary_sensor.my_geely_ex2_connected
       - type: entity
-        entity: lock.my_geely_ex5_doors
+        entity: lock.my_geely_ex2_doors
     sections:
 
       # ---------------- Status at a glance ----------------
@@ -63,18 +63,18 @@ views:
           - type: markdown
             text_only: true
             content: |-
-              {%- set b = states('sensor.my_geely_ex5_battery') %}
-              {%- set r = states('sensor.my_geely_ex5_electric_range') %}
-              {%- set plug = states('sensor.my_geely_ex5_charger_connection') %}
-              {%- set lu = states('sensor.my_geely_ex5_last_updated') %}
+              {%- set b = states('sensor.my_geely_ex2_battery') %}
+              {%- set r = states('sensor.my_geely_ex2_electric_range') %}
+              {%- set plug = states('sensor.my_geely_ex2_charger_connection') %}
+              {%- set lu = states('sensor.my_geely_ex2_last_updated') %}
               {#- Hybrids only. has_value() rules out unknown/unavailable AND a
                   missing entity, so on a battery-electric car every fuel branch
                   below simply does not render and the headline is unchanged. -#}
-              {%- set fr = states('sensor.my_geely_ex5_fuel_range') if has_value('sensor.my_geely_ex5_fuel_range') else none %}
-              {%- set engine = states('sensor.my_geely_ex5_engine_speed') | float(0) > 0 %}
+              {%- set fr = states('sensor.my_geely_ex2_fuel_range') if has_value('sensor.my_geely_ex2_fuel_range') else none %}
+              {%- set engine = states('sensor.my_geely_ex2_engine_speed') | float(0) > 0 %}
               ## {{ b if b not in ['unknown', 'unavailable'] else '--' }} % - {{ r if r not in ['unknown', 'unavailable'] else '--' }} km{% if fr %} + {{ fr }} km fuel{% endif %}
               {% if plug == 'Charging' %}Charging now{% elif plug == 'Plugged in' %}Plugged in, not charging{% elif engine %}Engine running{% else %}Running on battery{% endif %} -
-              {%- if is_state('lock.my_geely_ex5_doors', 'locked') %} doors locked{% else %} **doors unlocked**{% endif %} -
+              {%- if is_state('lock.my_geely_ex2_doors', 'locked') %} doors locked{% else %} **doors unlocked**{% endif %} -
               {#- as_datetime needs the none default: without it any state that is
                   not a timestamp RAISES and the whole card renders as an error box.
                   has_value() does not help - it only rules out unknown, it cannot
@@ -85,31 +85,31 @@ views:
               {%- if seen %} updated {{ (seen | as_local).strftime('%H:%M') }}{% else %} no fresh data{% endif %}
             grid_options: {columns: 12}
           - type: tile
-            entity: sensor.my_geely_ex5_battery
+            entity: sensor.my_geely_ex2_battery
             name: Battery
             color: green
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_electric_range
+            entity: sensor.my_geely_ex2_electric_range
             name: Range
             color: blue
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_charger_connection
+            entity: sensor.my_geely_ex2_charger_connection
             name: Charger
             icon: mdi:ev-plug-type2
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_total_mileage
+            entity: sensor.my_geely_ex2_total_mileage
             name: Odometer
             icon: mdi:counter
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_interior_temperature
+            entity: sensor.my_geely_ex2_interior_temperature
             name: Interior
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_exterior_temperature
+            entity: sensor.my_geely_ex2_exterior_temperature
             name: Exterior
             grid_options: {columns: 6}
 
@@ -121,7 +121,7 @@ views:
       - type: grid
         visibility:
           - condition: numeric_state
-            entity: sensor.my_geely_ex5_fuel_level
+            entity: sensor.my_geely_ex2_fuel_level
             above: -1
         cards:
           - type: heading
@@ -129,7 +129,7 @@ views:
             heading_style: title
             icon: mdi:gas-station
           - type: gauge
-            entity: sensor.my_geely_ex5_fuel_level_percent
+            entity: sensor.my_geely_ex2_fuel_level_percent
             name: Tank
             min: 0
             max: 100
@@ -140,23 +140,23 @@ views:
               red: 0
             grid_options: {columns: 6, rows: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_fuel_level
+            entity: sensor.my_geely_ex2_fuel_level
             name: In tank
             icon: mdi:fuel
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_fuel_range
+            entity: sensor.my_geely_ex2_fuel_range
             name: Fuel range
             icon: mdi:map-marker-distance
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_combined_range
+            entity: sensor.my_geely_ex2_combined_range
             name: Combined range
             color: purple
             icon: mdi:road-variant
             grid_options: {columns: 6}
           - type: tile
-            entity: binary_sensor.my_geely_ex5_fuel_flap
+            entity: binary_sensor.my_geely_ex2_fuel_flap
             name: Fuel flap
             grid_options: {columns: 6}
 
@@ -168,13 +168,13 @@ views:
             heading_style: title
             icon: mdi:remote
           - type: tile
-            entity: lock.my_geely_ex5_doors
+            entity: lock.my_geely_ex2_doors
             name: Doors
             features:
               - type: lock-commands
             grid_options: {columns: 12}
           - type: tile
-            entity: climate.my_geely_ex5_climate
+            entity: climate.my_geely_ex2_climate
             name: Pre-Conditioning
             features:
               - type: climate-hvac-modes
@@ -182,12 +182,12 @@ views:
               - type: target-temperature
             grid_options: {columns: 12}
           - type: tile
-            entity: switch.my_geely_ex5_defrost
+            entity: switch.my_geely_ex2_defrost
             name: Defrost
             icon: mdi:car-defrost-front
             grid_options: {columns: 6}
           - type: tile
-            entity: switch.my_geely_ex5_charging
+            entity: switch.my_geely_ex2_charging
             name: Charging
             icon: mdi:battery-charging
             grid_options: {columns: 6}
@@ -200,30 +200,30 @@ views:
             heading_style: title
             icon: mdi:flash
           - type: tile
-            entity: button.my_geely_ex5_find_car
+            entity: button.my_geely_ex2_find_car
             name: Find car
             icon: mdi:car-search
             tap_action: {action: toggle}
             grid_options: {columns: 4}
           - type: tile
-            entity: button.my_geely_ex5_unlock_trunk
+            entity: button.my_geely_ex2_unlock_trunk
             name: Trunk
             icon: mdi:car-back
             tap_action: {action: toggle}
             grid_options: {columns: 4}
           - type: tile
-            entity: button.my_geely_ex5_refresh_data
+            entity: button.my_geely_ex2_refresh_data
             name: Refresh
             icon: mdi:refresh
             tap_action: {action: toggle}
             grid_options: {columns: 4}
           - type: tile
-            entity: switch.my_geely_ex5_parking_comfort
+            entity: switch.my_geely_ex2_parking_comfort
             name: Parking comfort
             icon: mdi:seat-recline-extra
             grid_options: {columns: 6}
           - type: tile
-            entity: switch.my_geely_ex5_g_clean
+            entity: switch.my_geely_ex2_g_clean
             name: G-Clean
             icon: mdi:air-filter
             grid_options: {columns: 6}
@@ -238,16 +238,16 @@ views:
             icon: mdi:map-marker
           - type: map
             entities:
-              - entity: device_tracker.my_geely_ex5_location
+              - entity: device_tracker.my_geely_ex2_location
             theme_mode: auto
             auto_fit: true
             grid_options: {columns: 12, rows: 6}
           - type: tile
-            entity: device_tracker.my_geely_ex5_location
+            entity: device_tracker.my_geely_ex2_location
             name: Position
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_speed
+            entity: sensor.my_geely_ex2_speed
             name: Speed
             icon: mdi:speedometer
             grid_options: {columns: 6}
@@ -263,7 +263,7 @@ views:
           - type: conditional
             conditions:
               - condition: state
-                entity: lock.my_geely_ex5_doors
+                entity: lock.my_geely_ex2_doors
                 state: unlocked
             card:
               type: markdown
@@ -273,25 +273,25 @@ views:
             show_state: true
             columns: 3
             entities:
-              - entity: binary_sensor.my_geely_ex5_door_driver
+              - entity: binary_sensor.my_geely_ex2_door_driver
                 name: Driver
-              - entity: binary_sensor.my_geely_ex5_door_passenger
+              - entity: binary_sensor.my_geely_ex2_door_passenger
                 name: Passenger
-              - entity: binary_sensor.my_geely_ex5_door_rear_left
+              - entity: binary_sensor.my_geely_ex2_door_rear_left
                 name: Rear L
-              - entity: binary_sensor.my_geely_ex5_door_rear_right
+              - entity: binary_sensor.my_geely_ex2_door_rear_right
                 name: Rear R
-              - entity: binary_sensor.my_geely_ex5_trunk
+              - entity: binary_sensor.my_geely_ex2_trunk
                 name: Trunk
-              - entity: binary_sensor.my_geely_ex5_hood
+              - entity: binary_sensor.my_geely_ex2_hood
                 name: Hood
             grid_options: {columns: 12}
           - type: tile
-            entity: binary_sensor.my_geely_ex5_connected
+            entity: binary_sensor.my_geely_ex2_connected
             name: Link to car
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_last_updated
+            entity: sensor.my_geely_ex2_last_updated
             name: Last updated
             grid_options: {columns: 6}
 
@@ -305,12 +305,12 @@ views:
     max_columns: 3
     badges:
       - type: entity
-        entity: sensor.my_geely_ex5_battery
+        entity: sensor.my_geely_ex2_battery
         color: green
       - type: entity
-        entity: sensor.my_geely_ex5_charger_connection
+        entity: sensor.my_geely_ex2_charger_connection
       - type: entity
-        entity: sensor.my_geely_ex5_time_to_full_charge
+        entity: sensor.my_geely_ex2_time_to_full_charge
     sections:
 
       # ---------------- State of charge ----------------
@@ -321,7 +321,7 @@ views:
             heading_style: title
             icon: mdi:battery-high
           - type: gauge
-            entity: sensor.my_geely_ex5_battery
+            entity: sensor.my_geely_ex2_battery
             name: Battery
             min: 0
             max: 100
@@ -333,19 +333,19 @@ views:
             grid_options: {columns: 6, rows: 3}
           # Set max: to your car's realistic full-charge range in km.
           - type: gauge
-            entity: sensor.my_geely_ex5_electric_range
+            entity: sensor.my_geely_ex2_electric_range
             name: Range
             min: 0
             max: 450
             needle: true
             grid_options: {columns: 6, rows: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_charger_connection
+            entity: sensor.my_geely_ex2_charger_connection
             name: Charger
             icon: mdi:ev-plug-type2
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_time_to_full_charge
+            entity: sensor.my_geely_ex2_time_to_full_charge
             name: Time to full
             icon: mdi:timer-sand
             grid_options: {columns: 6}
@@ -354,21 +354,21 @@ views:
           # two legs but never their product, so this is the only place the
           # charge rate exists.
           - type: tile
-            entity: sensor.my_geely_ex5_charging_power
+            entity: sensor.my_geely_ex2_charging_power
             name: Charging now
             icon: mdi:lightning-bolt
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_charge_complete
+            entity: sensor.my_geely_ex2_charge_complete
             name: Full at
             icon: mdi:calendar-clock
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_charge_voltage
+            entity: sensor.my_geely_ex2_charge_voltage
             name: Voltage
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_charge_current
+            entity: sensor.my_geely_ex2_charge_current
             name: Current
             grid_options: {columns: 6}
 
@@ -380,12 +380,12 @@ views:
             heading_style: title
             icon: mdi:power-plug
           - type: tile
-            entity: switch.my_geely_ex5_charging
+            entity: switch.my_geely_ex2_charging
             name: Charging
             icon: mdi:battery-charging
             grid_options: {columns: 6}
           - type: tile
-            entity: binary_sensor.my_geely_ex5_charger_plug
+            entity: binary_sensor.my_geely_ex2_charger_plug
             name: Cable
             icon: mdi:power-plug-outline
             grid_options: {columns: 6}
@@ -393,17 +393,17 @@ views:
             heading: Scheduled charging
             heading_style: subtitle
           - type: tile
-            entity: switch.my_geely_ex5_scheduled_charging
+            entity: switch.my_geely_ex2_scheduled_charging
             name: Schedule
             icon: mdi:calendar-clock
             grid_options: {columns: 12}
           - type: tile
-            entity: time.my_geely_ex5_scheduled_charging_start
+            entity: time.my_geely_ex2_scheduled_charging_start
             name: Start
             icon: mdi:clock-start
             grid_options: {columns: 6}
           - type: tile
-            entity: time.my_geely_ex5_scheduled_charging_end
+            entity: time.my_geely_ex2_scheduled_charging_end
             name: End
             icon: mdi:clock-end
             grid_options: {columns: 6}
@@ -416,17 +416,17 @@ views:
             heading_style: title
             icon: mdi:leaf
           - type: tile
-            entity: sensor.my_geely_ex5_efficiency
+            entity: sensor.my_geely_ex2_efficiency
             name: Efficiency
             icon: mdi:gauge
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_average_consumption
+            entity: sensor.my_geely_ex2_average_consumption
             name: Consumption
             icon: mdi:lightning-bolt
             grid_options: {columns: 6}
           - type: statistic
-            entity: sensor.my_geely_ex5_total_mileage
+            entity: sensor.my_geely_ex2_total_mileage
             name: Driven, last 7 days
             stat_type: change
             period:
@@ -435,7 +435,7 @@ views:
                   days: 7
             grid_options: {columns: 6, rows: 2}
           - type: statistic
-            entity: sensor.my_geely_ex5_efficiency
+            entity: sensor.my_geely_ex2_efficiency
             name: Average efficiency, 7 days
             stat_type: mean
             period:
@@ -455,7 +455,7 @@ views:
           - type: statistics-graph
             title: Battery, past week
             entities:
-              - entity: sensor.my_geely_ex5_battery
+              - entity: sensor.my_geely_ex2_battery
                 name: Battery
             days_to_show: 7
             period: hour
@@ -475,11 +475,11 @@ views:
             title: Charging activity, last 48 h
             hours_to_show: 48
             entities:
-              - entity: sensor.my_geely_ex5_charger_connection
+              - entity: sensor.my_geely_ex2_charger_connection
                 name: Charger
-              - entity: switch.my_geely_ex5_charging
+              - entity: switch.my_geely_ex2_charging
                 name: Charging
-              - entity: sensor.my_geely_ex5_charging_power
+              - entity: sensor.my_geely_ex2_charging_power
                 name: Power
             grid_options: {columns: 12, rows: 8}
 
@@ -493,11 +493,11 @@ views:
     max_columns: 3
     badges:
       - type: entity
-        entity: sensor.my_geely_ex5_interior_temperature
+        entity: sensor.my_geely_ex2_interior_temperature
       - type: entity
-        entity: sensor.my_geely_ex5_exterior_temperature
+        entity: sensor.my_geely_ex2_exterior_temperature
       - type: entity
-        entity: climate.my_geely_ex5_climate
+        entity: climate.my_geely_ex2_climate
     sections:
 
       # ---------------- Pre-conditioning ----------------
@@ -508,7 +508,7 @@ views:
             heading_style: title
             icon: mdi:thermometer
           - type: thermostat
-            entity: climate.my_geely_ex5_climate
+            entity: climate.my_geely_ex2_climate
             name: Pre-Conditioning
             features:
               - type: climate-hvac-modes
@@ -517,12 +517,12 @@ views:
                 style: dropdown
             grid_options: {columns: 12}
           - type: tile
-            entity: sensor.my_geely_ex5_interior_temperature
+            entity: sensor.my_geely_ex2_interior_temperature
             name: Interior
             icon: mdi:home-thermometer
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_exterior_temperature
+            entity: sensor.my_geely_ex2_exterior_temperature
             name: Exterior
             icon: mdi:thermometer-lines
             grid_options: {columns: 6}
@@ -530,9 +530,9 @@ views:
             title: Cabin vs outside, last 24 h
             hours_to_show: 24
             entities:
-              - entity: sensor.my_geely_ex5_interior_temperature
+              - entity: sensor.my_geely_ex2_interior_temperature
                 name: Interior
-              - entity: sensor.my_geely_ex5_exterior_temperature
+              - entity: sensor.my_geely_ex2_exterior_temperature
                 name: Exterior
             grid_options: {columns: 12, rows: 4}
 
@@ -544,17 +544,17 @@ views:
             heading_style: title
             icon: mdi:snowflake-melt
           - type: tile
-            entity: switch.my_geely_ex5_defrost
+            entity: switch.my_geely_ex2_defrost
             name: Defrost
             icon: mdi:car-defrost-front
             grid_options: {columns: 6}
           - type: tile
-            entity: switch.my_geely_ex5_g_clean
+            entity: switch.my_geely_ex2_g_clean
             name: G-Clean
             icon: mdi:air-filter
             grid_options: {columns: 6}
           - type: tile
-            entity: switch.my_geely_ex5_parking_comfort
+            entity: switch.my_geely_ex2_parking_comfort
             name: Parking comfort
             icon: mdi:seat-recline-extra
             grid_options: {columns: 12}
@@ -567,25 +567,25 @@ views:
             heading_style: title
             icon: mdi:car-seat-heater
           - type: tile
-            entity: select.my_geely_ex5_seat_heat_driver
+            entity: select.my_geely_ex2_seat_heat_driver
             name: Driver
             features:
               - type: select-options
             grid_options: {columns: 6}
           - type: tile
-            entity: select.my_geely_ex5_seat_heat_passenger
+            entity: select.my_geely_ex2_seat_heat_passenger
             name: Passenger
             features:
               - type: select-options
             grid_options: {columns: 6}
           - type: tile
-            entity: select.my_geely_ex5_seat_heat_rear_left
+            entity: select.my_geely_ex2_seat_heat_rear_left
             name: Rear left
             features:
               - type: select-options
             grid_options: {columns: 6}
           - type: tile
-            entity: select.my_geely_ex5_seat_heat_rear_right
+            entity: select.my_geely_ex2_seat_heat_rear_right
             name: Rear right
             features:
               - type: select-options
@@ -599,25 +599,25 @@ views:
             heading_style: title
             icon: mdi:car-seat-cooler
           - type: tile
-            entity: select.my_geely_ex5_seat_vent_driver
+            entity: select.my_geely_ex2_seat_vent_driver
             name: Driver
             features:
               - type: select-options
             grid_options: {columns: 6}
           - type: tile
-            entity: select.my_geely_ex5_seat_vent_passenger
+            entity: select.my_geely_ex2_seat_vent_passenger
             name: Passenger
             features:
               - type: select-options
             grid_options: {columns: 6}
           - type: tile
-            entity: select.my_geely_ex5_seat_vent_rear_left
+            entity: select.my_geely_ex2_seat_vent_rear_left
             name: Rear left
             features:
               - type: select-options
             grid_options: {columns: 6}
           - type: tile
-            entity: select.my_geely_ex5_seat_vent_rear_right
+            entity: select.my_geely_ex2_seat_vent_rear_right
             name: Rear right
             features:
               - type: select-options
@@ -631,24 +631,24 @@ views:
             heading_style: title
             icon: mdi:car-door
           - type: tile
-            entity: switch.my_geely_ex5_window_ventilation
+            entity: switch.my_geely_ex2_window_ventilation
             name: Window ventilation
             icon: mdi:weather-windy
             grid_options: {columns: 12}
           - type: tile
-            entity: cover.my_geely_ex5_all_windows
+            entity: cover.my_geely_ex2_all_windows
             name: Windows
             features:
               - type: cover-open-close
             grid_options: {columns: 4}
           - type: tile
-            entity: cover.my_geely_ex5_sunroof
+            entity: cover.my_geely_ex2_sunroof
             name: Sunroof
             features:
               - type: cover-open-close
             grid_options: {columns: 4}
           - type: tile
-            entity: cover.my_geely_ex5_sunshade
+            entity: cover.my_geely_ex2_sunshade
             name: Sunshade
             features:
               - type: cover-open-close
@@ -664,11 +664,11 @@ views:
     max_columns: 3
     badges:
       - type: entity
-        entity: sensor.my_geely_ex5_total_mileage
+        entity: sensor.my_geely_ex2_total_mileage
       - type: entity
-        entity: sensor.my_geely_ex5_trip_meter
+        entity: sensor.my_geely_ex2_trip_meter
       - type: entity
-        entity: sensor.my_geely_ex5_days_to_service
+        entity: sensor.my_geely_ex2_days_to_service
     sections:
 
       # ---------------- Trip ----------------
@@ -679,37 +679,37 @@ views:
             heading_style: title
             icon: mdi:map-marker-distance
           - type: tile
-            entity: sensor.my_geely_ex5_total_mileage
+            entity: sensor.my_geely_ex2_total_mileage
             name: Odometer
             icon: mdi:counter
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_trip_meter
+            entity: sensor.my_geely_ex2_trip_meter
             name: Trip meter
             icon: mdi:map-marker-path
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_average_speed
+            entity: sensor.my_geely_ex2_average_speed
             name: Average speed
             icon: mdi:speedometer-medium
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_speed
+            entity: sensor.my_geely_ex2_speed
             name: Speed now
             icon: mdi:speedometer
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_engine_state
+            entity: sensor.my_geely_ex2_engine_state
             name: Drivetrain
             icon: mdi:engine
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_park_brake
+            entity: sensor.my_geely_ex2_park_brake
             name: Park brake
             icon: mdi:car-brake-parking
             grid_options: {columns: 6}
           - type: tile
-            entity: binary_sensor.my_geely_ex5_driver_seatbelt
+            entity: binary_sensor.my_geely_ex2_driver_seatbelt
             name: Driver seatbelt
             icon: mdi:seatbelt
             grid_options: {columns: 12}
@@ -719,7 +719,7 @@ views:
       - type: grid
         visibility:
           - condition: numeric_state
-            entity: sensor.my_geely_ex5_fuel_level
+            entity: sensor.my_geely_ex2_fuel_level
             above: -1
         cards:
           - type: heading
@@ -733,8 +733,8 @@ views:
                   their ratio is the share of driving actually done on battery.
                   Guarded against the both-zero case on a delivery-fresh car,
                   where the ratio is undefined rather than 0 %. -#}
-              {%- set e = states('sensor.my_geely_ex5_mileage_on_battery') | float(0) %}
-              {%- set f = states('sensor.my_geely_ex5_mileage_on_fuel') | float(0) %}
+              {%- set e = states('sensor.my_geely_ex2_mileage_on_battery') | float(0) %}
+              {%- set f = states('sensor.my_geely_ex2_mileage_on_fuel') | float(0) %}
               {%- set total = e + f %}
               {%- if total > 0 %}
               ## {{ (100 * e / total) | round(0) }} % electric
@@ -745,24 +745,24 @@ views:
               {%- endif %}
             grid_options: {columns: 12}
           - type: tile
-            entity: sensor.my_geely_ex5_mileage_on_battery
+            entity: sensor.my_geely_ex2_mileage_on_battery
             name: On battery
             color: green
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_mileage_on_fuel
+            entity: sensor.my_geely_ex2_mileage_on_fuel
             name: On petrol
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_fuel_consumption
+            entity: sensor.my_geely_ex2_fuel_consumption
             name: Fuel use, lifetime
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_trip_fuel_consumption
+            entity: sensor.my_geely_ex2_trip_fuel_consumption
             name: Fuel use, trip
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_trip_consumption
+            entity: sensor.my_geely_ex2_trip_consumption
             name: Power use, trip
             color: blue
             grid_options: {columns: 12}
@@ -772,7 +772,7 @@ views:
       - type: grid
         visibility:
           - condition: numeric_state
-            entity: sensor.my_geely_ex5_fuel_level
+            entity: sensor.my_geely_ex2_fuel_level
             above: -1
         cards:
           - type: heading
@@ -780,16 +780,16 @@ views:
             heading_style: title
             icon: mdi:engine
           - type: tile
-            entity: sensor.my_geely_ex5_engine_speed
+            entity: sensor.my_geely_ex2_engine_speed
             name: Engine speed
             icon: mdi:speedometer
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_engine_coolant_temperature
+            entity: sensor.my_geely_ex2_engine_coolant_temperature
             name: Coolant
             grid_options: {columns: 6}
           - type: gauge
-            entity: sensor.my_geely_ex5_engine_oil_health
+            entity: sensor.my_geely_ex2_engine_oil_health
             name: Oil health
             min: 0
             max: 100
@@ -800,7 +800,7 @@ views:
               red: 0
             grid_options: {columns: 6, rows: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_engine_hours_to_service
+            entity: sensor.my_geely_ex2_engine_hours_to_service
             name: Hours to service
             icon: mdi:wrench-clock
             grid_options: {columns: 6}
@@ -813,7 +813,7 @@ views:
             heading_style: title
             icon: mdi:car-battery
           - type: gauge
-            entity: sensor.my_geely_ex5_12v_battery
+            entity: sensor.my_geely_ex2_12v_battery
             name: 12V battery
             min: 0
             max: 100
@@ -824,7 +824,7 @@ views:
               red: 0
             grid_options: {columns: 6, rows: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_12v_voltage
+            entity: sensor.my_geely_ex2_12v_voltage
             name: 12V voltage
             icon: mdi:flash-triangle
             grid_options: {columns: 6}
@@ -837,25 +837,25 @@ views:
             heading_style: title
             icon: mdi:wrench-clock
           - type: tile
-            entity: sensor.my_geely_ex5_days_to_service
+            entity: sensor.my_geely_ex2_days_to_service
             name: Days to service
             icon: mdi:calendar-alert
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_distance_to_service
+            entity: sensor.my_geely_ex2_distance_to_service
             name: Distance to service
             icon: mdi:road-variant
             grid_options: {columns: 6}
           - type: tile
-            entity: binary_sensor.my_geely_ex5_connected
+            entity: binary_sensor.my_geely_ex2_connected
             name: Link to car
             grid_options: {columns: 6}
           - type: tile
-            entity: sensor.my_geely_ex5_last_updated
+            entity: sensor.my_geely_ex2_last_updated
             name: Last updated
             grid_options: {columns: 6}
           - type: tile
-            entity: button.my_geely_ex5_refresh_data
+            entity: button.my_geely_ex2_refresh_data
             name: Refresh now
             icon: mdi:refresh
             tap_action: {action: toggle}
@@ -870,22 +870,22 @@ views:
             heading_style: title
             icon: mdi:car-tire-alert
           - type: tile
-            entity: sensor.my_geely_ex5_tire_pressure_fl
+            entity: sensor.my_geely_ex2_tire_pressure_fl
             name: Front left
             icon: mdi:tire
             grid_options: {columns: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_tire_pressure_fr
+            entity: sensor.my_geely_ex2_tire_pressure_fr
             name: Front right
             icon: mdi:tire
             grid_options: {columns: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_tire_pressure_rl
+            entity: sensor.my_geely_ex2_tire_pressure_rl
             name: Rear left
             icon: mdi:tire
             grid_options: {columns: 3}
           - type: tile
-            entity: sensor.my_geely_ex5_tire_pressure_rr
+            entity: sensor.my_geely_ex2_tire_pressure_rr
             name: Rear right
             icon: mdi:tire
             grid_options: {columns: 3}
@@ -893,12 +893,12 @@ views:
             title: Tire pressure, last 7 days
             hours_to_show: 168
             entities:
-              - entity: sensor.my_geely_ex5_tire_pressure_fl
+              - entity: sensor.my_geely_ex2_tire_pressure_fl
                 name: Front left
-              - entity: sensor.my_geely_ex5_tire_pressure_fr
+              - entity: sensor.my_geely_ex2_tire_pressure_fr
                 name: Front right
-              - entity: sensor.my_geely_ex5_tire_pressure_rl
+              - entity: sensor.my_geely_ex2_tire_pressure_rl
                 name: Rear left
-              - entity: sensor.my_geely_ex5_tire_pressure_rr
+              - entity: sensor.my_geely_ex2_tire_pressure_rr
                 name: Rear right
             grid_options: {columns: 12, rows: 5}

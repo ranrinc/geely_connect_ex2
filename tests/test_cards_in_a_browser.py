@@ -1033,7 +1033,7 @@ def test_one_car_is_still_found_whatever_the_prefix_says():
         script = f"""() => {{
             const el = document.createElement({json.dumps(tag)});
             document.body.appendChild(el);
-            el.setConfig({{ prefix: "my_geely_ex5" }});
+            el.setConfig({{ prefix: "my_geely_ex2" }});
             el.hass = window.mkHass({{}});
             return {{ battery: el._eid("sensor", "battery"),
                       text: el.shadowRoot.textContent }};

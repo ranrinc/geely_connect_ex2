@@ -16,9 +16,9 @@ widget field takes a **Jinja template**, nothing else.
 2. Drop it where you want it and pick your Home Assistant server.
 3. Open one of the `.jinja` files here, copy **the whole file**, and paste it
    into the **Template** field.
-4. Search-replace `my_geely_ex5` with your own entity suffix - find it under
+4. Search-replace `my_geely_ex2` with your own entity suffix - find it under
    Settings → Devices & Services → Geely Connect → your car; ids look like
-   `sensor.my_geely_ex5_battery`.
+   `sensor.my_geely_ex2_battery`.
 5. Set **text size** (12-16 reads well) and a theme, then **UPDATE WIDGET**.
 
 ## Making it actually do something

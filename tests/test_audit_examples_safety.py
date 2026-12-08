@@ -17,7 +17,7 @@ from run import skip
 
 
 ROOT = Path(__file__).resolve().parent.parent
-PREFIX = "my_geely_ex5"
+PREFIX = "my_geely_ex2"
 WIDGET = ROOT / "android-widgets/attention.jinja"
 
 

@@ -1,12 +1,12 @@
 {#- Geely Connect - home-screen STATUS widget.
     Paste the whole file into the companion app's Template widget, then
-    search-replace my_geely_ex5 with your own entity suffix.
+    search-replace my_geely_ex2 with your own entity suffix.
     Text size 12-14 fits a 4x2 widget. -#}
-{%- set lock = states('lock.my_geely_ex5_doors') -%}
-{%- set batt = 'sensor.my_geely_ex5_battery' -%}
-{%- set rng = 'sensor.my_geely_ex5_electric_range' -%}
-{%- set conn = states('sensor.my_geely_ex5_charger_connection') | lower -%}
-{%- set done = 'sensor.my_geely_ex5_charge_complete' -%}
+{%- set lock = states('lock.my_geely_ex2_doors') -%}
+{%- set batt = 'sensor.my_geely_ex2_battery' -%}
+{%- set rng = 'sensor.my_geely_ex2_electric_range' -%}
+{%- set conn = states('sensor.my_geely_ex2_charger_connection') | lower -%}
+{%- set done = 'sensor.my_geely_ex2_charge_complete' -%}
 
 {#- Line 1: lock, charge, range -#}
 {%- set lock_txt = {'locked': '🔒 Locked', 'unlocked': '🔓 UNLOCKED',
@@ -40,12 +40,12 @@
 {#- Line 3: name what is open. A sensor that is not reporting is listed as
     quiet rather than counted as shut. -#}
 {%- set openings = {
-  'binary_sensor.my_geely_ex5_door_driver': 'driver door',
-  'binary_sensor.my_geely_ex5_door_passenger': 'passenger door',
-  'binary_sensor.my_geely_ex5_door_rear_left': 'rear left',
-  'binary_sensor.my_geely_ex5_door_rear_right': 'rear right',
-  'binary_sensor.my_geely_ex5_trunk': 'trunk',
-  'binary_sensor.my_geely_ex5_hood': 'hood'} -%}
+  'binary_sensor.my_geely_ex2_door_driver': 'driver door',
+  'binary_sensor.my_geely_ex2_door_passenger': 'passenger door',
+  'binary_sensor.my_geely_ex2_door_rear_left': 'rear left',
+  'binary_sensor.my_geely_ex2_door_rear_right': 'rear right',
+  'binary_sensor.my_geely_ex2_trunk': 'trunk',
+  'binary_sensor.my_geely_ex2_hood': 'hood'} -%}
 {%- set ns = namespace(open=[], quiet=0) -%}
 {%- for eid, label in openings.items() -%}
   {%- if is_state(eid, 'on') -%}{%- set ns.open = ns.open + [label] -%}
@@ -62,7 +62,7 @@
 {%- endif %}<br>
 
 {#- Line 4: how stale is this. Same guard as the finish time. -#}
-{%- set seen = as_timestamp(states('sensor.my_geely_ex5_last_updated'), 0) -%}
+{%- set seen = as_timestamp(states('sensor.my_geely_ex2_last_updated'), 0) -%}
 <i>
 {%- if seen > 0 -%}
   {%- set age = [((as_timestamp(now()) - seen) / 60) | round | int, 0] | max -%}
@@ -73,5 +73,5 @@
 {%- else -%}
   No update time yet
 {%- endif -%}
-{%- if is_state('binary_sensor.my_geely_ex5_connected', 'off') %} · ⚠️ offline{% endif -%}
+{%- if is_state('binary_sensor.my_geely_ex2_connected', 'off') %} · ⚠️ offline{% endif -%}
 </i>

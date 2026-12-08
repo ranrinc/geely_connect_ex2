@@ -13,7 +13,7 @@ from run import skip
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLIMATE = "climate.my_geely_ex5_climate"
+CLIMATE = "climate.my_geely_ex2_climate"
 
 
 def _ha():
@@ -161,7 +161,7 @@ def test_comfort_setpoints_use_ha_units_independently_of_sensor_units():
             # This is the documented user setting; targets remain Celsius.
             config["variables"]["climate_temperature_unit"] = hass.config.units.temperature_unit
             for sensor_unit, reading in (("°C", "5"), ("°F", "41")):
-                hass.states.async_set("sensor.my_geely_ex5_exterior_temperature", reading,
+                hass.states.async_set("sensor.my_geely_ex2_exterior_temperature", reading,
                                       {"unit_of_measurement": sensor_unit})
                 for target in (15.5, 22, 28.5):
                     config["variables"]["target_temp_c"] = target
@@ -221,7 +221,7 @@ def test_comfort_notifications_label_the_actual_sensor_unit():
                                (configs["geely_precool_hot_cabin"], "interior")):
             message = config["actions"][-1]["data"]["message"]
             for unit, reading in (("°C", "5"), ("°F", "41")):
-                hass.states.async_set(f"sensor.my_geely_ex5_{sensor}_temperature", reading,
+                hass.states.async_set(f"sensor.my_geely_ex2_{sensor}_temperature", reading,
                                       {"unit_of_measurement": unit})
                 variables = cv.SCRIPT_VARIABLES_SCHEMA(config["variables"]).async_render(hass, {})
                 rendered = Template(message, hass).async_render(variables)
@@ -315,7 +315,7 @@ async def _run_preheat(hass, unit_setting, target=22, low=15.5, high=28.5):
     hass.services.async_register("climate", "set_preset_mode", record)
     if not hass.services.has_service("notify", "mobile_app_your_phone"):
         hass.services.async_register("notify", "mobile_app_your_phone", lambda call: None)
-    hass.states.async_set("sensor.my_geely_ex5_exterior_temperature", "5",
+    hass.states.async_set("sensor.my_geely_ex2_exterior_temperature", "5",
                           {"unit_of_measurement": "°C"})
 
     config = _comfort()["geely_preheat_weekday_morning"]
