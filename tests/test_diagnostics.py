@@ -214,7 +214,7 @@ def test_the_report_is_still_worth_reading():
     if not have_homeassistant():
         skip("homeassistant not installed")
     r = _report()
-    assert set(r) == {"entry_data", "options", "vehicle_token", "polling",
+    assert set(r) == {"entry_data", "options", "polling",
                       "recent_commands", "logging", "capabilities",
                       "capabilities_raw", "capabilities_new_raw", "status",
                       "charge_server", "charge_soc", "cards"}

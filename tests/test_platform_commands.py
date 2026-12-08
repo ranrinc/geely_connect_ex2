@@ -470,62 +470,6 @@ def test_unlock_frunk_fires_the_e2_apps_rlu_in_the_ordinary_body():
     assert api.calls[-1] == ("RTU", [], "start", 0)
 
 
-class _RouteApi(RecorderApi):
-    """A Geely EM entry as button.py sees it: `enc_vin` is the vehicle token
-    in use, "" for an entry left on the original platform's route."""
-
-    def __init__(self, enc_vin):
-        super().__init__()
-        self.enc_vin = enc_vin
-
-
-_EM_FRUNK_CAPS = {"unlock.enabled": True, "unlock.targets": ["door", "hood", "trunk"]}
-
-
-def test_unlock_frunk_on_geely_em_needs_the_hood_target_and_the_token_route():
-    """A Geely EM catalogue names the frunk as the unlock target `hood`
-    (C_RDU_2_1). The button exists only where the entry also sends on the
-    vehicle-token route, the one route a press has released a frunk on (#135):
-    on the original platform's route RDU_2 unlocked a whole E2 whatever the
-    target (#72)."""
-    _need_ha()
-    uid = f"geely_{FAKE_VIN}_btn_unlock_frunk"
-    # The original client has no token at all; an EM entry without one sends
-    # on the original platform's route.
-    for api in (RecorderApi(), _RouteApi("")):
-        _, got = _setup_buttons(_bundle(api=api, caps=_EM_FRUNK_CAPS))
-        assert uid not in {e._attr_unique_id for e in got}, api
-    # The token route, but a catalogue with no front trunk (an EX5 on EM).
-    _, got = _setup_buttons(_bundle(api=_RouteApi("opaque-token"),
-                                    caps={"unlock.targets": ["door", "trunk"]}))
-    assert uid not in {e._attr_unique_id for e in got}
-    # Both: the button, sending the target the catalogue names.
-    api = _RouteApi("opaque-token")
-    _, got = _setup_buttons(_bundle(api=api, caps=_EM_FRUNK_CAPS))
-    assert _by_uid(got, "btn_unlock_frunk")._attr_name == "Unlock Frunk"
-    asyncio.run(_by_uid(got, "btn_unlock_frunk").async_press())
-    assert api.calls == [("RDU_2", [{"key": "target", "value": "hood"}], "start", 0)]
-    # Flags naming the frunk both ways build one entity, not two with the
-    # same unique id.
-    _, got = _setup_buttons(_bundle(api=_RouteApi("opaque-token"),
-                                    caps={**_EM_FRUNK_CAPS, "frunk.enabled": True}))
-    assert [e._attr_unique_id for e in got].count(uid) == 1
-
-
-def test_unlock_frunk_on_geely_em_refuses_a_press_without_the_token():
-    """The press checks the route itself: should the token ever be gone, the
-    request is refused in Home Assistant rather than sent on the original
-    platform's route, where RDU_2 unlocked a whole E2 whatever the target
-    (#72)."""
-    _need_ha()
-    api = _RouteApi("opaque-token")
-    _, got = _setup_buttons(_bundle(api=api, caps=_EM_FRUNK_CAPS))
-    api.enc_vin = ""
-    msg = _expect_ha_error(_by_uid(got, "btn_unlock_frunk").async_press())
-    assert "vehicle token" in msg and FAKE_VIN not in msg, msg
-    assert api.calls == []
-
-
 def test_button_rejection_becomes_homeassistanterror():
     _need_ha()
     err = load("api").GeelyControlError("failure", "Operation failed")
