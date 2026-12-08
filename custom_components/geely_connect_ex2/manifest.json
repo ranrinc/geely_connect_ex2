@@ -1,0 +1,29 @@
+{
+  "domain": "geely_connect_ex2",
+  "name": "Geely Connect for EX2",
+  "categories": [
+    "vehicles_transport.cars_evs"
+  ],
+  "codeowners": [
+    "@ranrinc"
+  ],
+  "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
+  "dependencies": [
+    "http",
+    "frontend"
+  ],
+  "documentation": "https://github.com/ranrinc/geely_connect_ex2",
+  "integration_type": "device",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/ranrinc/geely_connect_ex2/issues",
+  "requirements": [
+    "pycryptodome>=3.19.1",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0"
+  ],
+  "version": "1.0.0"
+}
+

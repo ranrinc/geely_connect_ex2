@@ -1,0 +1,661 @@
+"""Small pieces shared across the integration.
+
+These were each copied into six to eight platform modules before this file
+existed - `_walk` alone had eight definitions - so a change to any of them
+had to be made everywhere or the copies drifted apart silently.
+
+Nothing here talks to the car. It is all shaping of data the coordinator has
+already fetched, plus two Home Assistant conveniences.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import logging
+import math
+import os
+import re
+import time
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import homeassistant.util.yaml as yaml_util
+
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+
+from .const import (
+    CONF_CERT_PATH,
+    CONF_KEY_PATH,
+    CONF_LEGACY_CERT_PATHS,
+    CONF_VEHICLE_COLOR,
+    CONF_VEHICLE_MODEL_CODE,
+    CONF_VEHICLE_NICKNAME,
+    CONF_VEHICLE_POWER_TYPE,
+    CONF_VEHICLE_SERIES,
+    CONF_VIN,
+    DOMAIN,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+_VIN_DIR_RE = re.compile(r"[A-Za-z0-9]{8,20}")
+
+
+def _validated_storage_dir(
+    root: str,
+    original: str,
+    *,
+    source: str,
+    warn: bool,
+) -> str | None:
+    """Return `<root>/<vin>` when `original` resolves directly inside `root`.
+
+    Refuses non-VIN basenames, symlinks, junctions, and anything whose parent
+    or target resolves outside `root`.
+    """
+    name = os.path.basename(original)
+    directory = os.path.join(root, name)
+    if (not _VIN_DIR_RE.fullmatch(name)
+            or os.path.commonpath([directory, root]) != root
+            or os.path.realpath(os.path.dirname(original)) != root
+            or os.path.islink(original)
+            or os.path.realpath(original) != directory):
+        if warn:
+            _LOGGER.warning(
+                "Ignoring unsafe %s reference: must be a non-symlinked "
+                "vehicle directory inside integration storage",
+                source,
+            )
+        return None
+    return directory
+
+
+def legacy_material_dirs(
+    hass: HomeAssistant,
+    data: dict,
+    existing_only: bool = False,
+    *,
+    include_legacy: bool = True,
+    warn: bool = True,
+) -> list[str]:
+    """Validated immediate vehicle directories, never the storage root.
+
+    Runs in the executor: realpath checks must not block HA's event loop.
+    Symlinked vehicle directories and paths outside our root are refused.
+    `include_legacy=False` inspects only active references (cert/key paths
+    and current VIN), used when checking whether surviving sibling entries
+    still rely on a directory.
+    """
+    root = os.path.realpath(os.path.join(hass.config.path(".storage"), DOMAIN))
+    candidates: list[tuple[str, str]] = []
+
+    for key in (CONF_CERT_PATH, CONF_KEY_PATH):
+        path = data.get(key)
+        if not path:
+            continue
+        if (not isinstance(path, str)
+                or "\x00" in path
+                or not os.path.isabs(path)
+                or os.path.basename(path) not in ("cert.pem", "key.pem")):
+            if warn:
+                _LOGGER.warning(
+                    "Ignoring invalid %s reference: expected an absolute "
+                    "cert.pem or key.pem path",
+                    key,
+                )
+            continue
+        candidates.append((key, os.path.abspath(os.path.dirname(path))))
+
+    vin = data.get(CONF_VIN)
+    if isinstance(vin, str) and _VIN_DIR_RE.fullmatch(vin):
+        candidates.append((CONF_VIN, os.path.join(root, vin)))
+
+    if include_legacy:
+        retained = data.get(CONF_LEGACY_CERT_PATHS)
+        if isinstance(retained, (list, tuple)):
+            for item in retained:
+                old_vin = item.get(CONF_VIN) if isinstance(item, Mapping) else None
+                if not isinstance(old_vin, str) or not _VIN_DIR_RE.fullmatch(old_vin):
+                    if warn:
+                        _LOGGER.warning(
+                            "Ignoring invalid %s entry: expected a valid VIN record",
+                            CONF_LEGACY_CERT_PATHS,
+                        )
+                    continue
+                candidates.append((CONF_LEGACY_CERT_PATHS, os.path.join(root, old_vin)))
+        elif retained is not None and warn:
+            _LOGGER.warning(
+                "Ignoring invalid %s value: expected a list of VIN records",
+                CONF_LEGACY_CERT_PATHS,
+            )
+
+    directories: list[str] = []
+    for source, original in candidates:
+        directory = _validated_storage_dir(root, original, source=source, warn=warn)
+        if directory is None:
+            continue
+        if existing_only and not os.path.isdir(directory):
+            continue
+        if directory not in directories:
+            directories.append(directory)
+    return directories
+
+
+def vehicle_metadata(vehicle: dict) -> dict[str, str]:
+    """The entry-data fields we keep about the car, from one vehicle-list record.
+
+    Config flow writes these when the entry is created and
+    `_maybe_refetch_vehicle_metadata` refreshes them later. Both go through here
+    because the refresh used to rebuild the list by hand and dropped two of the
+    five - and one of the dropped fields, `powerType`, is what decides whether
+    the car gets fuel entities.
+
+    Nickname is empty rather than "Geely" when the car has neither a nickname
+    nor a model: the device name then falls through to the model code, which is
+    more use than the literal brand.
+    """
+    return {
+        CONF_VEHICLE_NICKNAME: (vehicle.get("nickname") or vehicle.get("nickName")
+                                or vehicle.get("model") or vehicle.get("modelName")
+                                or ""),
+        CONF_VEHICLE_SERIES: (vehicle.get("series") or vehicle.get("seriesName")
+                              or vehicle.get("appModelCode") or ""),
+        CONF_VEHICLE_MODEL_CODE: (vehicle.get("modelCode") or vehicle.get("seriesCode")
+                                  or vehicle.get("appModelCode") or ""),
+        CONF_VEHICLE_COLOR: vehicle.get("color") or "",
+        CONF_VEHICLE_POWER_TYPE: (vehicle.get("powerType") or vehicle.get("engineType")
+                                  or ""),
+    }
+
+
+# ---- credential at-rest encryption (defense-in-depth) ----------------------
+
+# The four window corners, in the order the protocol names them.
+WINDOW_CORNERS: tuple[str, ...] = ("Driver", "Passenger", "DriverRear", "PassengerRear")
+
+_CLIMATE_PATH = ("vehicleStatus", "additionalVehicleStatus", "climateStatus")
+_EV_PATH = ("vehicleStatus", "additionalVehicleStatus", "electricVehicleStatus")
+
+
+def walk(d: Any, path: tuple[str, ...]) -> Any:
+    """Follow a tuple of dict keys, returning None the moment one is missing.
+
+    Note this cannot distinguish "key absent" from "key present and null";
+    both are None. Every caller so far treats those the same.
+    """
+    cur = d
+    for key in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+        if cur is None:
+            return None
+    return cur
+
+
+def truthy(v: Any) -> bool:
+    """The server's several spellings of yes.
+
+    Deliberately NOT the same as switch.py's `_state_in`, which tests
+    membership in a per-entity tuple. They disagree: truthy("yes") is True
+    here and False there, so the two must not be merged.
+    """
+    return str(v).lower() in ("1", "true", "yes")
+
+
+# The car reports "no estimate available" for its minute countdowns as 2047,
+# which is 0x7FF - every bit of an 11-bit field set. Published verbatim it reads
+# as a real 34-hour estimate, so it has to be filtered where it enters.
+SIGNAL_UNAVAILABLE_MINUTES = 2047
+
+
+def minutes_or_none(v: Any) -> float | None:
+    """A minute countdown from the car, or None when it has no estimate.
+
+    Covers `timeToFullyCharged` and `timeToTargetDisCharged`. Anything
+    non-numeric, non-positive, or equal to the not-available sentinel is
+    absent rather than zero - a charger that is not running has no ETA, and
+    zero would render as "now".
+    """
+    try:
+        m = float(v)
+    except (TypeError, ValueError):
+        return None
+    # NaN slips through ordinary comparisons (every one is False), and a NaN
+    # minute count would blow up in timedelta() inside a state write.
+    if not math.isfinite(m) or m <= 0 or m >= SIGNAL_UNAVAILABLE_MINUTES:
+        return None
+    return m
+
+
+def steering_wheel_fitted(caps: dict | None, data: Any) -> bool:
+    """Whether there is evidence this car has a heated steering wheel.
+
+    Either signal is enough:
+      - the capability catalogue advertises `steel_wheel_heating` (parsed
+        into `steering_wheel_heat.enabled` since v1.35.1), or
+      - `steerWhlHeatingSts` reads the 1/2 on/off convention a fitted wheel
+        uses. Three Starrays without the feature read 0 (#4), so 0 and
+        absence are "no evidence", not "off".
+
+    Deliberately NOT default-permissive like the other capability gates: the
+    catalogue flag was underivable on every car before v1.35.1, so absence
+    of the flag is weak, and a pressable control on a car without the
+    hardware is the failure #13 was about.
+    """
+    if (caps or {}).get("steering_wheel_heat.enabled"):
+        return True
+    return walk(data or {}, (*_CLIMATE_PATH, "steerWhlHeatingSts")) in ("1", 1, "2", 2)
+
+
+def api_serves(api: Any, endpoint: str) -> bool:
+    """Whether the car's api can serve one of the secondary endpoints:
+    `state` (the *Active flags) or `charge_server` (the schedules).
+
+    The new-platform adapter says no to both until they are mapped, and an
+    entity that lives only on one of them can read nothing but unknown there
+    and fail when pressed - so it is not created, and the poll does not ask
+    (#88). The legacy client does not answer, and serves them all.
+    """
+    return bool(getattr(api, f"serves_{endpoint}", True))
+
+
+def api_reads_charge_server(api: Any) -> bool:
+    """Whether the poll should read the schedules now: the api serves them,
+    and has not stopped reading them for this session (the new platform does
+    after a refusal). Kept apart from api_serves, which also decides which
+    entities exist - a refusal must not remove them (#114)."""
+    return (api_serves(api, "charge_server")
+            and bool(getattr(api, "reads_charge_server", True)))
+
+
+def api_can_send(api: Any, service_id: str) -> bool:
+    """Whether a control with this serviceId would go out at all.
+
+    On the new platform's own route only what has been captured is mapped,
+    and an unmapped command fails without reaching the car; every other api
+    sends whatever it is given."""
+    can_send = getattr(api, "can_send", None)
+    return True if can_send is None else bool(can_send(service_id))
+
+
+def windows_open(data: Any) -> bool | None:
+    """True if any window the car reports is not closed.
+
+    None when the car reports no `winStatus*` field at all - a trim that does
+    not publish them must read unknown, not "open", or every "left open"
+    automation fires forever.
+    """
+    climate = walk(data or {}, _CLIMATE_PATH) or {}
+    any_seen = False
+    for corner in WINDOW_CORNERS:
+        v = climate.get(f"winStatus{corner}")
+        if v is None:
+            continue
+        any_seen = True
+        if str(v) != "2":           # "2" = closed
+            return True
+    return False if any_seen else None
+
+
+# The window corners in the doors' words (door_driver, door_passenger,
+# door_rear_left and door_rear_right read the same four fields), so a card that
+# draws the car puts each window beside its own door.
+_WINDOW_ROLES: dict[str, str] = {"Driver": "driver", "Passenger": "passenger",
+                                 "DriverRear": "rear_left",
+                                 "PassengerRear": "rear_right"}
+
+
+def open_windows(data: Any) -> list[str] | None:
+    """The corners whose window is not closed, in the doors' words.
+
+    windows_open's reading, corner by corner: "2" is closed and any other value
+    the car reports is open. None when the car reports no corner at all. Then
+    the attribute is absent, rather than an empty list that would read as every
+    window shut.
+    """
+    climate = walk(data or {}, _CLIMATE_PATH) or {}
+    seen = False
+    out: list[str] = []
+    for corner in WINDOW_CORNERS:
+        v = climate.get(f"winStatus{corner}")
+        if v is None:
+            continue
+        seen = True
+        if str(v) != "2":
+            out.append(_WINDOW_ROLES[corner])
+    return out if seen else None
+
+
+def slot_2_window(sched: Any) -> dict | None:
+    """The charging window an E2 keeps in charge-server slot 2 (#72).
+
+    The slot reads back as {timerId, scheduleList: [{startTime, endtime,
+    duration, day, timerActivation}]}. None when the slot holds no window -
+    there is then no time of the owner's to send, and none is invented.
+    """
+    windows = sched.get("scheduleList") if isinstance(sched, dict) else None
+    if not (isinstance(windows, list) and windows and isinstance(windows[0], dict)):
+        return None
+    window = windows[0]
+    if not (window.get("startTime") and window.get("endtime")):
+        return None
+    return window
+
+
+def slot_2_is_on(data: Any) -> bool | None:
+    """Whether an E2's Scheduled Charging is on, from what the car reports.
+
+    `chargeSts` in `electricVehicleStatus` is the state. In ten diagnostics
+    files from the one car that has this slot (#72, 16-19 October) it read
+    "1" after every start and "0" after every stop, the app's own toggle and
+    Home Assistant's alike, whether or not the car happened to be charging:
+    "1" while charging at 97 %, "0" while charging at 59 %, "1" plugged in at
+    58 % and *not* charging because the window had not opened - the car
+    honouring a start sent from here.
+
+    Slot 2's `timerId` ("1" on, "2" off) moved only for the app's own toggle;
+    a start from here left it at "2" while `chargeSts` went to "1" within 16
+    seconds. So `chargeSts` decides whenever the car sends it, and `timerId`
+    only when it does not. The order matters for an app-on followed by a
+    stop from here, where `timerId` would still say on.
+
+    None when neither field answers: unknown, not off.
+    """
+    ev = walk(data or {}, _EV_PATH) or {}
+    sts = str(ev.get("chargeSts"))
+    if sts in ("0", "1"):
+        return sts == "1"
+    sched = data.get("_scheduled_charging") if isinstance(data, dict) else None
+    sched = sched if isinstance(sched, dict) else {}
+    return {"1": True, "2": False}.get(str(sched.get("timerId")))
+
+
+def note_slot_2_state(data: Any, on: bool) -> None:
+    """Write the state just asked for into the coordinator's copy of the car.
+
+    Both fields `slot_2_is_on` reads, so the switch and the time entities
+    agree until the next poll replaces the copy with what the car says.
+    """
+    ev = walk(data or {}, _EV_PATH)
+    if isinstance(ev, dict):
+        ev["chargeSts"] = "1" if on else "0"
+    sched = data.get("_scheduled_charging") if isinstance(data, dict) else None
+    if isinstance(sched, dict):
+        sched["timerId"] = "1" if on else "2"
+
+
+def windows_position(data: Any) -> int | None:
+    """How far open the windows are, 0-100, as the most-open corner.
+
+    The car reports a per-corner `winPos*` alongside `winStatus*`; the command
+    range is 0-100 (step 4), and a vent crack reads ~8. Returns the maximum so
+    the aggregate "All Windows" cover reads how open the most-open window is,
+    or None when the car publishes no `winPos*` field at all.
+    """
+    climate = walk(data or {}, _CLIMATE_PATH) or {}
+    best: int | None = None
+    for corner in WINDOW_CORNERS:
+        v = climate.get(f"winPos{corner}")
+        if v is None:
+            continue
+        try:
+            n = int(float(v))
+        except (TypeError, ValueError):
+            continue
+        n = max(0, min(100, n))
+        best = n if best is None else max(best, n)
+    return best
+
+
+def note_schedule_intent(coordinator, on: bool, until: float) -> None:
+    """Remember that the owner just switched Scheduled Charging on or off.
+
+    The switch holds its own optimistic state for 60 s, but the time entities
+    read the slot the coordinator holds, and a poll in between can put the
+    server's not-yet-propagated answer back there. On an E2 the slot is
+    re-read on every poll while the plug is in, so a time change made a
+    minute after switching the schedule on went out as `stop` and switched it
+    off again (#72). The intent lives on the coordinator, which outlives
+    each poll's data dict, and is read by `schedule_intent`.
+    """
+    coordinator.geely_schedule_intent = (bool(on), float(until))
+
+
+_SCHEDULE_READ_GUARD_S = 15
+
+
+def note_schedule_write(coordinator) -> None:
+    """Protect the locally written window from an early charge-server read.
+
+    An accepted original-APAC write was visible at the first read under 8 s.
+    Keep early timer polls from replacing its local copy until the existing
+    first post-command refresh at 15 s. This is a short read-side guard, not
+    a guarantee about propagation on other vehicles or backends.
+    """
+    coordinator.geely_schedule_written_at = time.monotonic()
+
+
+def schedule_read_due(coordinator, now: float) -> bool:
+    """Whether a discarded schedule read owes a catch-up read on this poll.
+
+    Owed from the guard's end until a read past it brings the schedule
+    (schedule_read_result) or a read the poll makes anyway, started past
+    it, fails (schedule_read_missed).
+    """
+    if not getattr(coordinator, "geely_schedule_refetch", False):
+        return False
+    written_at = getattr(coordinator, "geely_schedule_written_at", None)
+    return written_at is not None and now >= written_at + _SCHEDULE_READ_GUARD_S
+
+
+def schedule_read_missed(coordinator, read_started: float, read_anyway: bool) -> None:
+    """End an owed catch-up read once a read the poll makes anyway, started
+    past the guard, has failed.
+
+    A catch-up read that fails is tried again on the next poll, but only up
+    to a read the poll makes anyway - the secondary cycle's, a Refresh
+    press's, a charging or just-stopped car's, one during a switch's hold:
+    once one of those has started past the guard and brought no schedule,
+    the slot is read on those polls only, as it is when nothing was written.
+    When the first read past the guard is such a read and fails, nothing is
+    retried before the next one. Before, a failing read went out on every
+    poll until one worked, the client stopped the reads or the entry
+    reloaded - on a parked car up to six times the cycle's reads, each with
+    up to three tries on a network error. A read that started inside the
+    guard ends nothing: the read past it is still owed.
+    """
+    written_at = getattr(coordinator, "geely_schedule_written_at", None)
+    if (read_anyway and written_at is not None
+            and read_started >= written_at + _SCHEDULE_READ_GUARD_S):
+        coordinator.geely_schedule_refetch = False
+
+
+def schedule_read_result(coordinator, result: dict, read_started: float) -> dict:
+    """Choose server truth, except for a read that could predate our write."""
+    written_at = getattr(coordinator, "geely_schedule_written_at", None)
+    current = (coordinator.data or {}).get("_scheduled_charging")
+    if (written_at is not None and isinstance(current, dict)
+            and read_started < written_at + _SCHEDULE_READ_GUARD_S):
+        # Read the current copy here: a command may have patched it while
+        # this poll awaited the charging GET or a later secondary read.
+        # Ask the next poll past the guard to re-read the schedule so a
+        # discarded read does not leave the local copy for a whole cycle -
+        # and, while that read fails, the polls after it up to a read the
+        # poll makes anyway (schedule_read_missed).
+        coordinator.geely_schedule_refetch = True
+        return current
+    coordinator.geely_schedule_refetch = False
+    return result
+
+
+def schedule_intent(coordinator, now: float) -> bool | None:
+    """The on/off the owner last asked for, while that hold still stands."""
+    intent = getattr(coordinator, "geely_schedule_intent", None)
+    if intent is None or now >= intent[1]:
+        return None
+    return intent[0]
+
+
+def schedule_refresh(hass: HomeAssistant, coordinator, *delays: float,
+                     after: Callable[[], None] | None = None) -> None:
+    """Poll the car again a little after a command, without blocking the call.
+
+    Delays are RELATIVE and cumulative: schedule_refresh(hass, c, 15, 20, 20)
+    refreshes at t=15, t=35 and t=55. The car acknowledges a command to the
+    gateway well before it acts on it, so an immediate refresh would just
+    re-read the old state.
+
+    `after` runs once the last refresh is done - used to drop an optimistic
+    override at the point real state is finally available. It runs even if a
+    refresh fails: `after` is what releases the optimistic override, and
+    skipping it would pin the entity to a guessed state until the next command.
+    Cancellation (config entry unloaded, Home Assistant stopping) is the one
+    case where it must not run - there is no entity left to write to.
+    """
+    async def _run() -> None:
+        try:
+            for delay in delays:
+                await asyncio.sleep(delay)
+                await coordinator.async_request_refresh()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - a background poll must not raise
+            # The class only: a traceback would print the error's words whole.
+            _LOGGER.debug("post-command refresh failed: %s", type(e).__name__)
+        if after is not None:
+            after()
+
+    # Tied to the config entry, which is what cancels it on an unload - the
+    # cancellation the docstring counts on. Left on hass the wait outlived a
+    # reload: the coordinator that had shut down ignored its refreshes, so
+    # `after` judged a rapid cycle on data frozen at the unload and could say
+    # the car had not started while the new entry showed it running; and a
+    # restart inside the wait drew Home Assistant's "task was still running"
+    # warning.
+    entry = getattr(coordinator, "config_entry", None)
+    if entry is not None:
+        entry.async_create_background_task(
+            hass, _run(), f"{DOMAIN} post-command refresh")
+    else:
+        hass.async_create_task(_run())
+
+
+_PACKAGE_DIR = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _error_kind(err: BaseException) -> str:
+    """The error's class, with its module unless it is a builtin."""
+    kind = type(err)
+    if kind.__module__ == "builtins":
+        return kind.__qualname__
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
+def _package_hops(err: BaseException) -> str:
+    """The error's way through this package, as `file.py:line` hops, from the
+    platform's call to where it was raised.
+
+    What a traceback tells a bug report, less what it must not carry: the
+    error's own words, and the source lines, which can quote them. An error
+    raised in the executor brings its frames there along on its traceback.
+    Up to eight are kept whole; past that, the first two - the platform's
+    call and the next - and the five nearest the fault. A cap that kept
+    only the innermost dropped the platform's own hop once the client went
+    six frames deep.
+    """
+    hops = []
+    tb = err.__traceback__
+    while tb is not None:
+        path = tb.tb_frame.f_code.co_filename
+        if os.path.normcase(os.path.dirname(os.path.abspath(path))) == _PACKAGE_DIR:
+            hops.append(f"{os.path.basename(path)}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    if len(hops) > 8:
+        hops = [*hops[:2], "...", *hops[-5:]]
+    return " > ".join(hops) or "outside this integration"
+
+
+def quote_failure(logger: logging.Logger, api: Any, err: BaseException,
+                  what: str, *args: Any) -> str:
+    """Log a command that failed short of an answer, and word it for the user.
+
+    An error raised outside the client - a socket's, a timeout's, a parser's -
+    was never scrubbed where it was raised, and its text can repeat what the
+    request sent, the session included. It is quoted through the client's
+    without_secrets(), for the log and for the error the caller raises - which
+    the caller raises `from None`, since a chained error prints whole in the
+    traceback Home Assistant logs at debug. The log line used to be that
+    traceback; it names the error's class and its hops through this package
+    instead, which is what finds the line. The setup flow logs its steps'
+    errors here as well, through its own without_secrets(): its form shows a
+    key, not the text.
+
+    It must not raise: it runs in the except block that raises the user's
+    error, and an error of its own would reach Home Assistant whole, chained
+    to the one it was quoting. An error the client cannot quote leaves its
+    class name, never str(). The line is put together here and handed to the
+    logger whole, so a `what` its arguments do not fit is caught here and
+    leaves no line: formatted in a handler, the same mistake is logging's to
+    report, on stderr, with the caught error chained. Only the error's class
+    is read unguarded.
+    """
+    kind = _error_kind(err)
+    try:
+        said = str(api.without_secrets(err))
+    except Exception:  # noqa: BLE001 - see above
+        said = kind
+    try:
+        line = f"{what % args} failed ({kind} at {_package_hops(err)}): {said}"
+        logger.error("%s", line)
+    except Exception:  # noqa: BLE001 - see above
+        pass
+    return said
+
+
+def speed_is_stale(basic: dict | None) -> bool:
+    """Is `speed` in this basicVehicleStatus a value the car disowns?
+
+    `speedValidity` sits next to `speed`, and when it goes false the number is
+    whatever the car last put there. On a parked EX5 the pair reads 0.0 with
+    the flag false, so they agree by coincidence - but a stale non-zero reading
+    is real motion as far as anything downstream can tell (#44).
+
+    Only an EXPLICIT falsy value counts. A trim that never reports the flag
+    behaves exactly as before, which is what keeps this from silently blanking
+    the speed on cars nobody has tested.
+
+    One rule, one place, because two callers act on it and they must not
+    drift: the sensor publishes unknown, and the poller must not read a
+    disowned number as driving - it decides the poll interval and, through
+    the driving lock, whether the card's buttons work at all.
+    """
+    if not isinstance(basic, dict):
+        return False
+    flag = basic.get("speedValidity")
+    return flag is not None and str(flag).strip().lower() in ("false", "0")
+
+
+def exterior_temp_is_stale(climate: dict | None) -> bool:
+    """Is `exteriorTemp` a reading the car disowns?
+
+    `exteriorTempValidity` sits beside it exactly as `speedValidity` sits
+    beside the speed, and it carries the same meaning: when it is false the
+    number is whatever was last left in that slot. A Colombian EX2 published
+    130 with the flag false while the real air was 25-28 (#24) - and the
+    per-entry temperature offset cannot rescue that one, because it is not a
+    measurement to correct. Unknown is the honest reading.
+
+    Only an EXPLICIT falsy value counts, so a trim that never reports the flag
+    behaves exactly as before - the same rule that keeps the speed gate from
+    blanking cars nobody has tested.
+    """
+    if not isinstance(climate, dict):
+        return False
+    flag = climate.get("exteriorTempValidity")
+    return flag is not None and str(flag).strip().lower() in ("false", "0")
+
+

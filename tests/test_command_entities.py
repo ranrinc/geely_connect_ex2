@@ -1,0 +1,1233 @@
+"""Command paths of the switch, select and time platforms.
+
+test_entities.py proves the platforms BUILD; this file proves the built
+entities FIRE correctly: the exact serviceId / params each command sends,
+the state each entity derives from its documented status path, the
+optimistic windows that bridge the slow server propagation, and the
+GeelyControlError -> HomeAssistantError wrapping the user actually sees.
+
+Everything runs against a recorder fake for the API - no network, and no
+sleeps: `schedule_refresh` is replaced with a recorder and the platforms'
+`time` modules with a pinned clock, both restored in try/finally.
+"""
+import asyncio
+import logging
+import time
+from contextlib import contextmanager
+from datetime import time as dtime
+
+from conftest import FAKE_VIN, have_homeassistant, load
+from run import skip
+
+# Any fixed epoch works - only deltas matter. Deliberately in the past, so
+# an optimistic window computed against the pinned clock reads as already
+# expired if an assert accidentally runs against the real clock.
+_PIN = 1_700_000_000.0
+
+
+# ---------------------------------------------------------------- harness ---
+
+class _Clock:
+    """Stands in for the `time` module inside a platform (.time() and
+    .monotonic(), which a switch reading the state block calls on a press)."""
+
+    def __init__(self, now: float = _PIN):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+
+class _RefreshRec:
+    """Records schedule_refresh(hass, coordinator, *delays) calls."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, hass, coordinator, *delays, **kw):
+        self.calls.append(delays)
+
+
+class _Api:
+    """Recorder fake for bundle["api"]: logs every call, optionally raises."""
+
+    def __init__(self, raise_=None):
+        self.calls = []
+        self.raise_ = raise_
+
+    def control(self, service_id, parameters=None, command="start", duration=0):
+        self.calls.append(("control", service_id, parameters, command, duration))
+        if self.raise_ is not None:
+            raise self.raise_
+        return {"code": "1000"}
+
+    def scheduled_charging_set(self, *, command, start_time, end_time,
+                               rbc_target="2", rbc="2", charge_model="0"):
+        self.calls.append(("scheduled_charging_set", {
+            "command": command, "start_time": start_time,
+            "end_time": end_time, "rbc_target": rbc_target,
+            "charge_model": charge_model}))
+        if self.raise_ is not None:
+            raise self.raise_
+        return {"code": "1000"}
+
+    def scheduled_charging_set_slot_2(self, *, command, start_time, end_time, day):
+        self.calls.append(("slot_2", command, start_time, end_time, day))
+        if self.raise_ is not None:
+            raise self.raise_
+        return {"code": "1000"}
+
+    def without_secrets(self, text):
+        # The platforms quote an error and an answer through the client (the
+        # real one is GeelyApi.without_secrets); this fake holds no secrets.
+        return str(text)
+
+
+class _Coord:
+    last_update_success = True
+
+    def __init__(self, data):
+        self.data = data
+
+    def async_add_listener(self, cb, *a, **k):
+        return lambda: None
+
+
+class _Entry:
+    entry_id = "e1"
+    data = {"vin": FAKE_VIN, "pressure_unit": "psi"}
+    options: dict = {}
+
+    def async_on_unload(self, fn):
+        return fn
+
+
+class _Hass:
+    def __init__(self):
+        self.data = {}
+
+    async def async_add_executor_job(self, fn, *args):
+        return fn(*args)
+
+    def async_create_task(self, coro, *a, **k):
+        coro.close()
+        return None
+
+
+def _status(climate=None, ev=None, state=None, sched=None):
+    return {
+        "vehicleStatus": {
+            "basicVehicleStatus": {},
+            "additionalVehicleStatus": {
+                "climateStatus": climate if climate is not None else {},
+                "electricVehicleStatus": ev if ev is not None else {},
+            },
+        },
+        "_state": state if state is not None else {},
+        "_scheduled_charging": sched if sched is not None else {},
+    }
+
+
+def _bundle(data, api=None, caps=None):
+    hass = _Hass()
+    b = {"api": api if api is not None else _Api(),
+         "coordinator": _Coord(data), "vin": FAKE_VIN,
+         "device_name": "Geely EX5 (0000)", "capabilities": caps or {}}
+    hass.data["geely_connect_ex2"] = {"e1": b}
+    return hass, b
+
+
+@contextmanager
+def _patched(mod, **attrs):
+    """Swap module attributes for the duration of a with-block."""
+    old = {k: getattr(mod, k) for k in attrs}
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(mod, k, v)
+
+
+def _quiet(ent):
+    """Entities call async_write_ha_state after a fire; a bare stub has no
+    hass to write to, so silence it on the instance."""
+    ent.async_write_ha_state = lambda: None
+    return ent
+
+
+def _expect_error(coro):
+    """Run a command; it must raise HomeAssistantError. Returns the error."""
+    from homeassistant.exceptions import HomeAssistantError
+    logging.disable(logging.CRITICAL)   # the failure paths log tracebacks
+    try:
+        asyncio.run(coro)
+    except HomeAssistantError as e:
+        assert FAKE_VIN not in str(e), "VIN leaked into user-facing error text"
+        return e
+    finally:
+        logging.disable(logging.NOTSET)
+    raise AssertionError("HomeAssistantError not raised")
+
+
+def _switch_def(sw, key):
+    return next(d for d in sw.SWITCH_DEFS if d[0] == key)
+
+
+def _seat(sel, hass, bundle, key):
+    defn = next(d for d in sel.SEAT_DEFS if d[0] == key)
+    return _quiet(sel.GeelySeatLevel(hass, bundle, *defn))
+
+
+# ------------------------------------------------------- switch: GeelySwitch ---
+
+def test_charging_switch_sends_the_documented_rcs_params():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    hass, b = _bundle(_status(), api=api)
+    ent = sw.GeelySwitch(hass, b, *_switch_def(sw, "charging")[:-1])
+    rec = _RefreshRec()
+    with _patched(sw, schedule_refresh=rec):
+        asyncio.run(ent.async_turn_on())
+        asyncio.run(ent.async_turn_off())
+    assert api.calls == [
+        ("control", "RCS", [{"key": "operation", "value": "1"},
+                            {"key": "rcs.restart", "value": "1"}], "start", 0),
+        ("control", "RCS", [{"key": "operation", "value": "0"},
+                            {"key": "rcs.terminate", "value": "1"}], "stop", 0),
+    ], api.calls
+    assert rec.calls == [(8,), (8,)], rec.calls
+
+
+def test_generic_switch_state_comes_from_its_declared_path():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    data = _status(ev={"statusOfChargerConnection": "3"})
+    hass, b = _bundle(data)
+    charging = sw.GeelySwitch(hass, b, *_switch_def(sw, "charging")[:-1])
+    assert charging.is_on is True
+    data["vehicleStatus"]["additionalVehicleStatus"][
+        "electricVehicleStatus"]["statusOfChargerConnection"] = "0"
+    assert charging.is_on is False
+    hass2, b2 = _bundle(_status())          # path absent entirely
+    assert sw.GeelySwitch(hass2, b2, *_switch_def(sw, "charging")[:-1]).is_on is False
+
+
+def test_a_rejected_generic_switch_command_raises_homeassistanterror():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    gce = load("api").GeelyControlError
+    rec = _RefreshRec()
+
+    boom = gce("8070", "The last request has not yet been executed")
+    api = _Api(raise_=boom)
+    hass, b = _bundle(_status(), api=api)
+    ent = sw.GeelySwitch(hass, b, *_switch_def(sw, "charging")[:-1])
+    with _patched(sw, schedule_refresh=rec):
+        e = _expect_error(ent.async_turn_on())
+    assert "Geely RCS: The last request has not yet been executed" in str(e), e
+    assert e.__cause__ is boom
+    assert rec.calls == [], "a failed command must not schedule a refresh"
+
+    api2 = _Api(raise_=RuntimeError("socket closed"))
+    hass2, b2 = _bundle(_status(), api=api2)
+    ent2 = sw.GeelySwitch(hass2, b2, *_switch_def(sw, "charging")[:-1])
+    with _patched(sw, schedule_refresh=rec):
+        e2 = _expect_error(ent2.async_turn_off())
+    assert "Geely RCS failure: socket closed" in str(e2), e2
+    assert rec.calls == []
+
+
+def test_capability_flags_skip_exactly_the_flagged_switches():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    # Flag off the table-driven charging switch: the four dedicated classes stay.
+    hass, b = _bundle(_status(), caps={"charging.enabled": False})
+    got = []
+    asyncio.run(sw.async_setup_entry(hass, _Entry(), lambda e, *a, **k: got.extend(e)))
+    assert sorted(type(e).__name__ for e in got) == [
+        "GeelyDefrostSwitch", "GeelyGCleanSwitch",
+        "GeelyScheduledChargingSwitch", "GeelyWindowVentilationSwitch"], got
+    # Flag off everything: no switches built.
+    hass, b = _bundle(_status(), caps={
+        "windows.enabled": False, "gclean.enabled": False,
+        "defrost.enabled": False, "scheduled_charging.enabled": False,
+        "charging.enabled": False})
+    got = []
+    asyncio.run(sw.async_setup_entry(hass, _Entry(), lambda e, *a, **k: got.extend(e)))
+    assert got == [], got
+
+
+# ------------------------------------------------ switch: dedicated classes ---
+
+def test_window_ventilation_commands_and_state():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    climate = {"winStatusDriver": "2", "winStatusPassenger": "2",
+               "winStatusDriverRear": "2", "winStatusPassengerRear": "2"}
+    data = _status(climate=climate)
+    hass, b = _bundle(data, api=api)
+    ent = sw.GeelyWindowVentilationSwitch(hass, b)
+    rec = _RefreshRec()
+    with _patched(sw, schedule_refresh=rec):
+        asyncio.run(ent.async_turn_on())
+        asyncio.run(ent.async_turn_off())
+    assert api.calls == [
+        ("control", "RWS_2", [{"key": "target", "value": "ventilate"}], "start", 0),
+        ("control", "RWS_2", [{"key": "target", "value": "window"}], "stop", 0),
+    ], api.calls
+    assert rec.calls == [(8,), (8,)]
+    assert ent.is_on is False                 # all four corners closed
+    climate["winStatusDriver"] = "1"
+    assert ent.is_on is True                  # any corner off its stop
+
+
+def test_window_ventilation_on_a_1_0_car_sends_what_its_app_sends():
+    """An E2's app cracks the windows with RWS `rws: ventilate` start and
+    closes them with the same parameter on stop (#72). RWS_2 was forwarded to
+    that car and never carried out."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    hass, b = _bundle(_status(climate={}), api=api, caps={"windows.rws_1_0": True})
+    ent = sw.GeelyWindowVentilationSwitch(hass, b)
+    with _patched(sw, schedule_refresh=_RefreshRec()):
+        asyncio.run(ent.async_turn_on())
+        asyncio.run(ent.async_turn_off())
+    assert api.calls == [
+        ("control", "RWS", [{"key": "rws", "value": "ventilate"}], "start", 0),
+        ("control", "RWS", [{"key": "rws", "value": "ventilate"}], "stop", 0),
+    ], api.calls
+    hass2, b2 = _bundle(_status())
+    assert sw.GeelyWindowVentilationSwitch(hass2, b2).is_on is None
+
+
+def test_gclean_commands_carry_cabin_and_six_seconds():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    hass, b = _bundle(_status(), api=api)
+    ent = sw.GeelyGCleanSwitch(hass, b)
+    rec = _RefreshRec()
+    with _patched(sw, schedule_refresh=rec):
+        asyncio.run(ent.async_turn_on())
+        asyncio.run(ent.async_turn_off())
+    assert api.calls == [
+        ("control", "RCC_2", [{"key": "rcc.ventilation", "value": "cabin"}], "start", 6),
+        ("control", "RCC_2", [{"key": "rcc.ventilation", "value": "cabin"}], "stop", 6),
+    ], api.calls
+    assert rec.calls == [(8,), (8,)]
+
+
+def test_gclean_state_and_the_ac_defrost_mutex():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    climate = {}
+    data = _status(climate=climate)
+    hass, b = _bundle(data)
+    ent = sw.GeelyGCleanSwitch(hass, b)
+    assert ent.is_on is None                  # no airBlowerActive reported
+    climate["airBlowerActive"] = "true"
+    assert ent.is_on is True
+    climate["airBlowerActive"] = "false"
+    assert ent.is_on is False
+    assert ent.available is True
+    climate["preClimateActive"] = "true"      # AC on -> car rejects G-clean
+    assert ent.available is False
+    climate["preClimateActive"] = "false"
+    climate["defrost"] = "true"               # defrost on -> same mutex
+    assert ent.available is False
+    climate["defrost"] = "false"
+    assert ent.available is True
+    b["coordinator"].last_update_success = False
+    try:
+        assert ent.available is False         # coordinator failure wins
+    finally:
+        b["coordinator"].last_update_success = True
+
+
+def test_defrost_commands_carry_conditioner_2_level_2():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    hass, b = _bundle(_status(), api=api)
+    ent = sw.GeelyDefrostSwitch(hass, b)
+    rec = _RefreshRec()
+    with _patched(sw, schedule_refresh=rec):
+        asyncio.run(ent.async_turn_on())
+        asyncio.run(ent.async_turn_off())
+    params = [{"key": "rce.conditioner", "value": "2"},
+              {"key": "rce.level", "value": "2"}]
+    assert api.calls == [("control", "RCE_2", params, "start", 90),
+                        ("control", "RCE_2", params, "stop", 0)], api.calls
+    assert rec.calls == [(8,), (8,)]
+
+
+def test_defrost_state_reads_climate_defrost():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    climate = {}
+    hass, b = _bundle(_status(climate=climate))
+    ent = sw.GeelyDefrostSwitch(hass, b)
+    assert ent.is_on is None
+    climate["defrost"] = "true"
+    assert ent.is_on is True
+    climate["defrost"] = "false"
+    assert ent.is_on is False
+
+
+# ------------------------------------------- switch: scheduled charging ---
+
+def test_scheduled_charging_switch_writes_the_full_body():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    sched = {"rbcStartTime": "22:30", "rbcEndTime": "06:15",
+             "rbcTarget": "1", "rbcModel": "5", "bcCycleActive": "false"}
+    data = _status(sched=sched)
+    hass, b = _bundle(data, api=api)
+    ent = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(sw, schedule_refresh=rec, time=clock):
+        asyncio.run(ent.async_turn_on())
+    # The whole current schedule rides along - only `command` flips.
+    assert api.calls == [("scheduled_charging_set", {
+        "command": "start", "start_time": "22:30", "end_time": "06:15",
+        "rbc_target": "1", "charge_model": "5"})], api.calls
+    # Peer entities read the flip from the patched coordinator data.
+    assert sched["bcCycleActive"] == "true"
+    assert ent._optimistic_on is True
+    assert ent._optimistic_until == clock.now + 60
+    assert rec.calls == [(15, 20, 20)], rec.calls
+
+
+def test_scheduled_charging_switch_defaults_an_empty_schedule():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    data = _status(sched={})
+    hass, b = _bundle(data, api=api)
+    ent = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+    with _patched(sw, schedule_refresh=_RefreshRec(), time=_Clock()):
+        asyncio.run(ent.async_turn_off())
+    assert api.calls == [("scheduled_charging_set", {
+        "command": "stop", "start_time": "23:00", "end_time": "07:00",
+        "rbc_target": "2", "charge_model": "0"})], api.calls
+    assert data["_scheduled_charging"]["bcCycleActive"] == "false"
+
+
+def test_scheduled_charging_is_on_and_its_60s_optimistic_hold():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    sched = {"rbcStartTime": "23:00", "rbcEndTime": "07:00",
+             "bcCycleActive": "true"}
+    data = _status(sched=sched)
+    hass, b = _bundle(data, api=_Api())
+    ent = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(sw, schedule_refresh=rec, time=clock):
+        assert ent.is_on is True              # from bcCycleActive
+        asyncio.run(ent.async_turn_off())
+        assert ent.is_on is False             # optimistic, immediately
+        # The server keeps reporting the STALE state for ~30s - the
+        # override must not be defeated by it.
+        sched["bcCycleActive"] = "true"
+        assert ent.is_on is False
+        clock.now += 61                       # hold expires after 60s
+        assert ent.is_on is True              # back to reading the server
+    # State derivations without any optimistic override:
+    hass2, b2 = _bundle(_status(sched={}))
+    assert sw.GeelyScheduledChargingSwitch(hass2, b2).is_on is None
+    hass3, b3 = _bundle(_status(sched={"rbcStartTime": "23:00"}))
+    # Schedule data present but bcCycleActive absent = schedule OFF, not unknown.
+    assert sw.GeelyScheduledChargingSwitch(hass3, b3).is_on is False
+
+
+def test_every_dedicated_switch_wraps_rejections_in_homeassistanterror():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    gce = load("api").GeelyControlError
+    cases = [
+        (sw.GeelyWindowVentilationSwitch, "Geely Window Ventilation"),
+        (sw.GeelyGCleanSwitch, "Geely G-Clean"),
+        (sw.GeelyDefrostSwitch, "Geely Defrost"),
+        (sw.GeelyScheduledChargingSwitch, "Geely Scheduled Charging"),
+    ]
+    rec = _RefreshRec()
+    for cls, label in cases:
+        # A server rejection carries the server's message.
+        api = _Api(raise_=gce("failure", "Operation failed"))
+        sched = {"rbcStartTime": "23:00"}
+        hass, b = _bundle(_status(sched=sched), api=api)
+        ent = _quiet(cls(hass, b))
+        with _patched(sw, schedule_refresh=rec, time=_Clock()):
+            e = _expect_error(ent.async_turn_on())
+        assert f"{label}: Operation failed" in str(e), (label, e)
+        # An unexpected exception is wrapped, not swallowed.
+        api2 = _Api(raise_=RuntimeError("boom"))
+        hass2, b2 = _bundle(_status(sched={"rbcStartTime": "23:00"}), api=api2)
+        ent2 = _quiet(cls(hass2, b2))
+        with _patched(sw, schedule_refresh=rec, time=_Clock()):
+            e2 = _expect_error(ent2.async_turn_off())
+        assert f"{label} failure: boom" in str(e2), (label, e2)
+    assert rec.calls == [], "a failed command must not schedule a refresh"
+    # The scheduled-charging failure must leave no optimistic residue and
+    # must not patch the coordinator's schedule.
+    assert ent._optimistic_on is None and ent2._optimistic_on is None
+    assert "bcCycleActive" not in sched
+
+
+# ------------------------------------------------------------------ select ---
+
+def test_seat_selects_send_level_and_seat_params():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sel = load("select")
+    api = _Api()
+    hass, b = _bundle(_status(), api=api)
+    heat = _seat(sel, hass, b, "seat_heat_driver")
+    vent = _seat(sel, hass, b, "seat_vent_passenger")
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(sel, schedule_refresh=rec, time=clock):
+        asyncio.run(heat.async_select_option("High"))
+        asyncio.run(heat.async_select_option("Off"))
+        asyncio.run(vent.async_select_option("Low"))
+    assert api.calls == [
+        ("control", "RCE_2", [{"key": "rce.level", "value": "3"},
+                              {"key": "rce.heat", "value": "front-left"}], "start", 90),
+        ("control", "RCE_2", [{"key": "rce.level", "value": "0"},
+                              {"key": "rce.heat", "value": "front-left"}], "stop", 90),
+        ("control", "RCE_2", [{"key": "rce.level", "value": "1"},
+                              {"key": "rce.ventilation", "value": "front-right"}], "start", 90),
+    ], api.calls
+    assert rec.calls == [(8, 17)] * 3, rec.calls
+
+
+def test_an_unknown_seat_level_is_ignored_not_sent():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sel = load("select")
+    api = _Api()
+    hass, b = _bundle(_status(), api=api)
+    ent = _seat(sel, hass, b, "seat_heat_driver")
+    rec = _RefreshRec()
+    logging.disable(logging.CRITICAL)         # it warns, deliberately
+    try:
+        with _patched(sel, schedule_refresh=rec):
+            asyncio.run(ent.async_select_option("Turbo"))
+    finally:
+        logging.disable(logging.NOTSET)
+    assert api.calls == [] and rec.calls == [], (api.calls, rec.calls)
+
+
+def test_seat_state_decoding_heat_and_vent_disagree_on_purpose():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sel = load("select")
+    climate = {}
+    hass, b = _bundle(_status(climate=climate))
+    heat = _seat(sel, hass, b, "seat_heat_driver")
+    vent = _seat(sel, hass, b, "seat_vent_driver")
+    assert heat.current_option == "Off"       # nothing reported
+    # HEAT: *HeatSts is the level directly.
+    for sts, want in (("3", "High"), ("2", "Medium"), ("1", "Low"), ("0", "Off"),
+                      ("x", "Off"), ("7", "Off"), ("-1", "Off")):
+        climate["drvHeatSts"] = sts
+        assert heat.current_option == want, (sts, heat.current_option)
+    # VENT: *VentSts is a 1=on / 2=off flag; the level lives in *VentDetail.
+    climate["drvVentSts"], climate["drvVentDetail"] = "2", "3"
+    assert vent.current_option == "Off"       # sts says off, detail ignored
+    climate["drvVentSts"] = "1"
+    assert vent.current_option == "High"
+    climate["drvVentDetail"] = "2"
+    assert vent.current_option == "Medium"
+    del climate["drvVentDetail"]
+    assert vent.current_option == "Off"       # on with no level reads Off
+    climate["drvVentDetail"] = "x"
+    assert vent.current_option == "Off"
+    climate["drvVentDetail"] = "9"
+    assert vent.current_option == "Off"       # out of range
+
+
+def test_seat_select_optimism_drops_on_server_match_or_timeout():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sel = load("select")
+    api = _Api()
+    climate = {"drvHeatSts": "0"}
+    hass, b = _bundle(_status(climate=climate), api=api)
+    ent = _seat(sel, hass, b, "seat_heat_driver")
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(sel, schedule_refresh=rec, time=clock):
+        asyncio.run(ent.async_select_option("High"))
+        assert ent.current_option == "High"   # server still stale at "0"
+        climate["drvHeatSts"] = "3"           # server caught up
+        assert ent.current_option == "High"
+        assert ent._optimistic_option is None, "override not dropped on match"
+        climate["drvHeatSts"] = "0"           # override gone - server rules
+        assert ent.current_option == "Off"
+        asyncio.run(ent.async_select_option("Low"))
+        assert ent.current_option == "Low"
+        clock.now += 31                       # 30s window expires
+        assert ent.current_option == "Off"
+
+
+def test_a_rejected_seat_command_sets_no_optimistic_state():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sel = load("select")
+    gce = load("api").GeelyControlError
+    rec = _RefreshRec()
+    api = _Api(raise_=gce("8070", "The last request has not yet been executed"))
+    hass, b = _bundle(_status(climate={"drvHeatSts": "0"}), api=api)
+    ent = _seat(sel, hass, b, "seat_heat_driver")
+    with _patched(sel, schedule_refresh=rec, time=_Clock()):
+        e = _expect_error(ent.async_select_option("High"))
+        assert "Geely seat heat (front-left): The last request" in str(e), e
+        # Fire-first: a rejected command must not make the UI lie.
+        assert ent._optimistic_option is None
+        assert ent.current_option == "Off"
+    api2 = _Api(raise_=RuntimeError("boom"))
+    hass2, b2 = _bundle(_status(), api=api2)
+    ent2 = _seat(sel, hass2, b2, "seat_vent_driver")
+    with _patched(sel, schedule_refresh=rec, time=_Clock()):
+        e2 = _expect_error(ent2.async_select_option("Medium"))
+    assert "Geely seat vent failure: boom" in str(e2), e2
+    assert rec.calls == []
+
+
+# -------------------------------------------------------------------- time ---
+
+def test_hhmm_parse_and_format():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    assert t._parse_hhmm("23:05") == dtime(23, 5)
+    assert t._parse_hhmm("7:5") == dtime(7, 5)
+    assert t._parse_hhmm(None) is None
+    assert t._parse_hhmm("") is None
+    assert t._parse_hhmm("0705") is None      # no colon
+    assert t._parse_hhmm("xx:yy") is None     # not numbers
+    assert t._parse_hhmm("25:00") is None     # not a valid hour
+    assert t._parse_hhmm(2300) is None        # a number, not a time string
+    assert t._fmt_hhmm(dtime(7, 5)) == "07:05"
+    assert t._fmt_hhmm(dtime(23, 59)) == "23:59"
+
+
+def test_an_e2_catalogue_gets_its_slot_2_schedule_and_no_charge_switch():
+    """The chain, end to end: the 1.0-scheme rows two real E2s declare (#72)
+    go through capabilities.parse, and out the other side there is no
+    Charging switch - the app has no start/stop there - while Scheduled
+    Charging and its two times exist, set up for slot 2."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    cap = load("capabilities")
+    sw = load("switch")
+    t = load("time")
+    caps = cap.parse([
+        {"functionId": "remote_charge_1", "valueEnable": True,
+         "valueEnum": "remote_charge_1_chargestart",
+         "paramsJson": [{"nameKey": "remote_charge_1_chargestarttime",
+                         "config": "remote_charge_1_chargestart"}]},
+        {"functionId": "remote_appointment_charging", "valueEnable": True,
+         "paramsJson": [{"nameKey": "booking_travel_1_AC", "config": "booking_travel_1_AC"},
+                        {"nameKey": "remote_charge_1_chargestarttime",
+                         "config": "remote_charge_1_chargestart"}]},
+        {"functionId": "honk_flash", "valueEnable": True},
+    ])
+    hass, b = _bundle(_status(), caps=caps)
+    got = []
+    asyncio.run(sw.async_setup_entry(hass, _Entry(), lambda e, *a, **k: got.extend(e)))
+    names = sorted(type(e).__name__ for e in got)
+    sched = next(e for e in got if type(e).__name__ == "GeelyScheduledChargingSwitch")
+    assert sched._slot_2 is True
+    uids = [e._attr_unique_id for e in got]
+    assert f"geely_{FAKE_VIN}_sw_charging" not in uids, got
+    assert "GeelyWindowVentilationSwitch" in names and "GeelyDefrostSwitch" in names, names
+    got = []
+    asyncio.run(t.async_setup_entry(hass, _Entry(), lambda e, *a, **k: got.extend(e)))
+    assert [(e._kind, e._slot_2) for e in got] == [("start", True), ("end", True)], got
+
+
+def test_time_entities_skip_only_when_both_capability_flags_deny():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    hass, b = _bundle(_status(), caps={"scheduled_charging.enabled": False,
+                                       "charging.enabled": False})
+    got = []
+    asyncio.run(t.async_setup_entry(hass, _Entry(), lambda e, *a, **k: got.extend(e)))
+    assert got == [], got
+    # One flag still on keeps the pair (the two flags are alternates).
+    hass, b = _bundle(_status(), caps={"scheduled_charging.enabled": False})
+    got = []
+    asyncio.run(t.async_setup_entry(hass, _Entry(), lambda e, *a, **k: got.extend(e)))
+    assert sorted(e._attr_unique_id for e in got) == [
+        f"geely_{FAKE_VIN}_time_scheduled_charging_end",
+        f"geely_{FAKE_VIN}_time_scheduled_charging_start"], got
+
+
+def test_time_set_writes_the_full_body_and_preserves_the_command():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    api = _Api()
+    sched = {"rbcStartTime": "23:00", "rbcEndTime": "07:00",
+             "bcCycleActive": "true", "rbcTarget": "1", "rbcModel": "4"}
+    data = _status(sched=sched)
+    hass, b = _bundle(data, api=api)
+    start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(t, schedule_refresh=rec, time_mod=clock):
+        asyncio.run(start.async_set_value(dtime(21, 45)))
+    # Full body: new start, UNCHANGED end/target/model, and command=start
+    # because the schedule is currently active - editing the time alone
+    # must not toggle it.
+    assert api.calls == [("scheduled_charging_set", {
+        "command": "start", "start_time": "21:45", "end_time": "07:00",
+        "rbc_target": "1", "charge_model": "4"})], api.calls
+    # Coordinator data is patched so the switch reads the fresh time.
+    assert sched["rbcStartTime"] == "21:45"
+    assert rec.calls == [(15, 20, 20)], rec.calls
+
+
+def test_time_set_on_an_inactive_or_empty_schedule_keeps_it_off():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    api = _Api()
+    sched = {"rbcStartTime": "23:00", "rbcEndTime": "07:00"}  # no bcCycleActive
+    hass, b = _bundle(_status(sched=sched), api=api)
+    end = _quiet(t.GeelyScheduledChargingTime(hass, b, "end"))
+    with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+        asyncio.run(end.async_set_value(dtime(6, 30)))
+    assert api.calls == [("scheduled_charging_set", {
+        "command": "stop", "start_time": "23:00", "end_time": "06:30",
+        "rbc_target": "2", "charge_model": "0"})], api.calls
+    assert sched["rbcEndTime"] == "06:30"
+    # A car with no schedule at all falls back to the documented defaults.
+    api2 = _Api()
+    hass2, b2 = _bundle(_status(sched={}), api=api2)
+    start2 = _quiet(t.GeelyScheduledChargingTime(hass2, b2, "start"))
+    with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+        asyncio.run(start2.async_set_value(dtime(1, 5)))
+    assert api2.calls == [("scheduled_charging_set", {
+        "command": "stop", "start_time": "01:05", "end_time": "07:00",
+        "rbc_target": "2", "charge_model": "0"})], api2.calls
+
+
+def test_a_window_change_while_off_is_refused_where_windows_need_start():
+    """The new platform's charge service keeps a window only when it comes
+    with `start`; sent with `stop` it is acknowledged and lost. The time
+    entity is the one caller that knows it is changing the window, so it
+    refuses there - with or without a window on the car (#114 review, 2, 6)."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    for sched in ({"rbcStartTime": "23:00", "rbcEndTime": "07:00",
+                   "bcCycleActive": "false"}, {}):
+        api = _Api()
+        api.stores_window_only_with_start = True
+        hass, b = _bundle(_status(sched=sched), api=api)
+        ent = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+        with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+            e = _expect_error(ent.async_set_value(dtime(22, 30)))
+        assert "switch it on first" in str(e), e
+        assert api.calls == [] and ent._optimistic_value is None
+    # With the schedule on, the change goes out with `start` as before.
+    api = _Api()
+    api.stores_window_only_with_start = True
+    sched = {"rbcStartTime": "23:00", "rbcEndTime": "07:00", "bcCycleActive": "true"}
+    hass, b = _bundle(_status(sched=sched), api=api)
+    ent = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+        asyncio.run(ent.async_set_value(dtime(22, 30)))
+    assert api.calls[0][1]["command"] == "start"
+    assert api.calls[0][1]["start_time"] == "22:30"
+
+
+def test_time_value_reads_its_field_and_holds_optimistically():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    sched = {"rbcStartTime": "23:00", "rbcEndTime": "07:15"}
+    hass, b = _bundle(_status(sched=sched), api=_Api())
+    start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    end = _quiet(t.GeelyScheduledChargingTime(hass, b, "end"))
+    assert start.native_value == dtime(23, 0)
+    assert end.native_value == dtime(7, 15)
+    hass2, b2 = _bundle(_status(sched={}))
+    assert t.GeelyScheduledChargingTime(hass2, b2, "start").native_value is None
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(t, schedule_refresh=rec, time_mod=clock):
+        asyncio.run(start.async_set_value(dtime(21, 45)))
+        sched["rbcStartTime"] = "23:00"       # a stale poll writes back
+        assert start.native_value == dtime(21, 45)   # held for 60s
+        clock.now += 61
+        assert start.native_value == dtime(23, 0)    # then the server rules
+
+
+def test_a_rejected_time_write_leaves_no_optimistic_trace():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    gce = load("api").GeelyControlError
+    rec = _RefreshRec()
+    api = _Api(raise_=gce("8070", "The last request has not yet been executed"))
+    sched = {"rbcStartTime": "23:00", "rbcEndTime": "07:00"}
+    hass, b = _bundle(_status(sched=sched), api=api)
+    ent = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    with _patched(t, schedule_refresh=rec, time_mod=_Clock()):
+        e = _expect_error(ent.async_set_value(dtime(1, 30)))
+    assert "Geely Scheduled Charging time: The last request" in str(e), e
+    assert ent._optimistic_value is None
+    assert sched["rbcStartTime"] == "23:00", "failed write patched the data"
+    assert rec.calls == []
+    api2 = _Api(raise_=RuntimeError("boom"))
+    hass2, b2 = _bundle(_status(sched={}), api=api2)
+    ent2 = _quiet(t.GeelyScheduledChargingTime(hass2, b2, "end"))
+    with _patched(t, schedule_refresh=rec, time_mod=_Clock()):
+        e2 = _expect_error(ent2.async_set_value(dtime(2, 0)))
+    assert "Geely Scheduled Charging time failure: boom" in str(e2), e2
+
+
+# ----------------------------------------- the optimistic hold on toggles ---
+
+def test_a_toggle_holds_its_requested_state_through_a_stale_poll():
+    """The poll 8s after a command routinely re-reads the snapshot from BEFORE
+    the command, and every unheld switch snapped back to its old state on
+    screen while the car was executing - reported live by an owner pressing
+    Defrost and watching it revert. The hold ignores a contradicting poll
+    inside the window, because a snapshot older than the command cannot
+    testify about it."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    data = _status(climate={"defrost": "false"})
+    hass, b = _bundle(data)
+    ent = sw.GeelyDefrostSwitch(hass, b)
+    with _patched(sw, schedule_refresh=_RefreshRec()):
+        asyncio.run(ent.async_turn_on())
+    # The stale poll still says off; the switch must not follow it.
+    assert ent.is_on is True, "a stale poll snapped the toggle back"
+
+
+def test_the_hold_ends_the_moment_a_poll_confirms():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    data = _status(climate={"defrost": "false"})
+    hass, b = _bundle(data)
+    ent = sw.GeelyDefrostSwitch(hass, b)
+    with _patched(sw, schedule_refresh=_RefreshRec()):
+        asyncio.run(ent.async_turn_on())
+    data["vehicleStatus"]["additionalVehicleStatus"]["climateStatus"]["defrost"] = "true"
+    assert ent.is_on is True
+    assert ent._hold_state is None, "a confirming poll did not release the hold"
+    # And once released, raw state rules again - including a later off.
+    data["vehicleStatus"]["additionalVehicleStatus"]["climateStatus"]["defrost"] = "false"
+    assert ent.is_on is False
+
+
+def test_the_hold_expires_rather_than_pinning_a_refused_command():
+    """If the car never confirms - a genuinely refused command - the window
+    runs out and the raw state returns. Optimism is bounded."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    data = _status(climate={"defrost": "false"})
+    hass, b = _bundle(data)
+    ent = sw.GeelyDefrostSwitch(hass, b)
+    with _patched(sw, schedule_refresh=_RefreshRec()):
+        asyncio.run(ent.async_turn_on())
+    ent._hold_until = 0.0                       # the 45s window has passed
+    assert ent.is_on is False, "expired optimism beat the raw state"
+
+
+def test_every_command_switch_carries_the_hold():
+    """The bounce was reported on 'the built-in cards' generally, not one
+    switch, so the fix has to cover every toggle a card renders. A new switch
+    class that forgets the mixin lands right back in the bug."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    for cls in (sw.GeelySwitch, sw.GeelyGCleanSwitch, sw.GeelyDefrostSwitch,
+                sw.GeelyWindowVentilationSwitch):
+        assert issubclass(cls, sw._OptimisticHold), cls.__name__
+
+
+def test_the_hold_writes_state_when_the_entity_is_on_hass():
+    """_write_held_state is guarded because tests drive bare entities, but on a
+    real entity (hass set) it must actually push the held state so the toggle
+    shows its requested value at once rather than waiting for the next poll."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    hass, b = _bundle(_status(climate={"defrost": "false"}))
+    ent = sw.GeelyDefrostSwitch(hass, b)
+    ent.hass = hass                      # as if added to Home Assistant
+    writes = []
+    ent.async_write_ha_state = lambda: writes.append(1)
+    ent._hold(True)
+    ent._write_held_state()
+    assert writes == [1], "the held state was not written on a live entity"
+
+
+# --------------------------------- scheduled charging in slot 2 (an E2) ---
+
+_SLOT_2_CAPS = {"scheduled_charging.enabled": True, "scheduled_charging.slot_2": True}
+
+
+def _slot_2(timer_id="1", window=True):
+    """The slot as an E2 reads it back (#72): `timerId` "1" while on."""
+    sched = {"bizType": 2, "id": 898610, "timerId": timer_id, "scheduleList": []}
+    if window:
+        sched["scheduleList"] = [{"duration": "07:00", "endtime": "17:00",
+                                  "startTime": "10:00", "timerActivation": "1",
+                                  "day": "1,2,3,4,5,6,7"}]
+    return sched
+
+
+def test_the_slot_2_switch_reads_charge_sts_and_falls_back_to_the_timer_id():
+    """Ten files from the one E2 (#72): `chargeSts` "1" after every start and
+    "0" after every stop, the app's and HA's, charging or not. `timerId` went
+    to "1" for the app's toggle only, so it decides when `chargeSts` is
+    missing. Anything else is unknown, not off."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    cases = (
+        ({"chargeSts": "1"}, "2", True),      # 19 Oct, 1.json: HA start, car not charging
+        ({"chargeSts": "0"}, "1", False),     # app-on then a stop from here
+        ({"chargeSts": 1}, "2", True),
+        ({"chargeSts": ""}, "1", True),       # fallback
+        ({}, "1", True), ({}, "2", False), ({}, "0", None), ({}, None, None),
+    )
+    for ev, timer_id, want in cases:
+        hass, b = _bundle(_status(ev=ev, sched=_slot_2(timer_id)), caps=_SLOT_2_CAPS)
+        assert sw.GeelyScheduledChargingSwitch(hass, b).is_on is want, (ev, timer_id)
+    # An empty slot (the read failed) does not blank a state the car reports.
+    hass, b = _bundle(_status(ev={"chargeSts": "1"}), caps=_SLOT_2_CAPS)
+    assert sw.GeelyScheduledChargingSwitch(hass, b).is_on is True
+    hass, b = _bundle(None, caps=_SLOT_2_CAPS)
+    assert sw.GeelyScheduledChargingSwitch(hass, b).is_on is None
+    hass, b = _bundle(_status(ev={"chargeSts": "1"}, sched=_slot_2("1")))
+    assert sw.GeelyScheduledChargingSwitch(hass, b).is_on is False   # slot 6 rules
+
+
+def test_a_slot_2_press_writes_both_fields_the_switch_reads():
+    """The coordinator's copy of the car says what was just asked for, in
+    `chargeSts` and `timerId` alike, until the next poll. With no status
+    block and no slot there is nothing to write and nothing breaks."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    data = _status(ev={"chargeSts": "0"}, sched=_slot_2("2"))
+    hass, b = _bundle(data, caps=_SLOT_2_CAPS)
+    ent = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+    with _patched(sw, schedule_refresh=_RefreshRec(), time=_Clock()):
+        asyncio.run(ent.async_turn_on())
+    ev = data["vehicleStatus"]["additionalVehicleStatus"]["electricVehicleStatus"]
+    assert (ev["chargeSts"], data["_scheduled_charging"]["timerId"]) == ("1", "1")
+    h = load("helpers")
+    bare = {"_scheduled_charging": None}
+    h.note_slot_2_state(bare, False)
+    assert bare == {"_scheduled_charging": None}
+    h.note_slot_2_state(None, True)
+
+
+def test_maknijs_19_october_sequence_sends_the_time_change_as_start():
+    """Switch on from HA at 13:16Z; the car honoured it (plugged in at 58 %,
+    outside the window, not charging) and `chargeSts` read "1", but the slot's
+    `timerId` stayed "2", so the switch showed off and the two time changes
+    at 13:20Z went out as `stop`. Read `chargeSts` and they go out as start."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw, t = load("switch"), load("time")
+    api = _Api()
+    data = _status(ev={"chargeSts": "0"}, sched=_slot_2("2"))
+    hass, b = _bundle(data, api=api, caps=_SLOT_2_CAPS)
+    switch = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+    start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    clock = _Clock()
+    with _patched(sw, schedule_refresh=_RefreshRec(), time=clock), \
+            _patched(t, schedule_refresh=_RefreshRec(), time_mod=clock):
+        asyncio.run(switch.async_turn_on())
+        # The car's answer, as the polls read it back: chargeSts moved, timerId did not.
+        data["vehicleStatus"]["additionalVehicleStatus"]["electricVehicleStatus"]["chargeSts"] = "1"
+        data["_scheduled_charging"]["timerId"] = "2"
+        clock.now += 141                        # the 60 s hold is long gone
+        assert switch.is_on is True
+        asyncio.run(start.async_set_value(dtime(13, 59)))
+    assert [c[:2] for c in api.calls] == [("slot_2", "start"), ("slot_2", "start")], api.calls
+
+
+def test_the_slot_2_switch_sends_the_window_the_car_holds():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api = _Api()
+    sched = _slot_2("2")
+    hass, b = _bundle(_status(sched=sched), api=api, caps=_SLOT_2_CAPS)
+    ent = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+    rec, clock = _RefreshRec(), _Clock()
+    with _patched(sw, schedule_refresh=rec, time=clock):
+        asyncio.run(ent.async_turn_on())
+        assert ent.is_on is True
+        asyncio.run(ent.async_turn_off())
+    assert api.calls == [("slot_2", "start", "10:00", "17:00", "1,2,3,4,5,6,7"),
+                         ("slot_2", "stop", "10:00", "17:00", "1,2,3,4,5,6,7")], api.calls
+    assert sched["timerId"] == "2" and ent._optimistic_until == clock.now + 60
+    assert rec.calls == [(15, 20, 20), (15, 20, 20)], rec.calls
+    # A window read back without `day` still goes out with every day.
+    del sched["scheduleList"][0]["day"]
+    with _patched(sw, schedule_refresh=_RefreshRec(), time=_Clock()):
+        asyncio.run(ent.async_turn_on())
+    assert api.calls[-1][-1] == "1,2,3,4,5,6,7", api.calls
+
+
+def test_the_slot_2_switch_invents_no_window_and_reports_failures():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw = load("switch")
+    api_mod = load("api")
+    for sched in (_slot_2("2", window=False),
+                  {"timerId": "2", "scheduleList": [{"startTime": "10:00"}]},
+                  {"timerId": "2", "scheduleList": ["10:00"]}):
+        api = _Api()
+        hass, b = _bundle(_status(sched=sched), api=api, caps=_SLOT_2_CAPS)
+        e = _expect_error(_quiet(sw.GeelyScheduledChargingSwitch(hass, b)).async_turn_on())
+        assert "set the start and end once in the Geely app" in str(e), e
+        assert api.calls == [], sched
+    for err, text in ((api_mod.GeelyControlError("8070", "busy"), "Geely Scheduled Charging: "),
+                      (RuntimeError("socket closed"), "failure: socket closed")):
+        hass, b = _bundle(_status(sched=_slot_2("2")), api=_Api(raise_=err), caps=_SLOT_2_CAPS)
+        ent = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+        with _patched(sw, schedule_refresh=_RefreshRec(), time=_Clock()):
+            e = _expect_error(ent.async_turn_on())
+        assert text in str(e), e
+        assert ent._optimistic_on is None
+
+
+def test_the_slot_2_times_read_and_write_the_window():
+    """A new time goes out with the other end unchanged and the switch's
+    current command, so editing a time does not toggle the schedule."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    for timer_id, command in (("1", "start"), ("2", "stop")):
+        api = _Api()
+        sched = _slot_2(timer_id)
+        hass, b = _bundle(_status(sched=sched), api=api, caps=_SLOT_2_CAPS)
+        start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+        end = _quiet(t.GeelyScheduledChargingTime(hass, b, "end"))
+        assert (start.native_value, end.native_value) == (dtime(10, 0), dtime(17, 0))
+        rec, clock = _RefreshRec(), _Clock()
+        with _patched(t, schedule_refresh=rec, time_mod=clock):
+            asyncio.run(end.async_set_value(dtime(6, 30)))
+        assert api.calls == [("slot_2", command, "10:00", "06:30", "1,2,3,4,5,6,7")], api.calls
+        assert sched["scheduleList"][0] == {
+            "duration": "20:30", "endtime": "06:30", "startTime": "10:00",
+            "timerActivation": "1", "day": "1,2,3,4,5,6,7"}, sched
+        assert end.native_value == dtime(6, 30) and rec.calls == [(15, 20, 20)]
+    api = _Api()
+    sched = _slot_2("1")
+    del sched["scheduleList"][0]["day"]
+    hass, b = _bundle(_status(sched=sched), api=api, caps=_SLOT_2_CAPS)
+    start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+        asyncio.run(start.async_set_value(dtime(23, 0)))
+    assert api.calls == [("slot_2", "start", "23:00", "17:00", "1,2,3,4,5,6,7")], api.calls
+
+
+def test_a_time_change_after_a_switch_press_keeps_the_pressed_state():
+    """maknij's sequence on his E2 (#72): switch on from HA, a poll puts the
+    server's stale `timerId` "2" back, then a time change a minute later. It
+    went out as `stop` and switched the schedule off. For the switch's 60 s
+    hold the time entity sends what was pressed; after it, what the slot
+    reads. The same for slot 6, whose `bcCycleActive` lags the same way."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    sw, t = load("switch"), load("time")
+    def stale_slot_2(data):
+        data["_scheduled_charging"]["timerId"] = "2"
+        data["vehicleStatus"]["additionalVehicleStatus"]["electricVehicleStatus"]["chargeSts"] = "0"
+
+    cases = (
+        (_SLOT_2_CAPS, _slot_2("2"), {"chargeSts": "0"}, stale_slot_2, "slot_2"),
+        ({}, {"rbcStartTime": "10:00", "rbcEndTime": "17:00"}, None,
+         lambda d: d["_scheduled_charging"].pop("bcCycleActive", None),
+         "scheduled_charging_set"),
+    )
+    for caps, sched, ev, stale_poll, call in cases:
+        api = _Api()
+        data = _status(ev=ev, sched=sched)
+        hass, b = _bundle(data, api=api, caps=caps)
+        switch = _quiet(sw.GeelyScheduledChargingSwitch(hass, b))
+        end = _quiet(t.GeelyScheduledChargingTime(hass, b, "end"))
+        clock = _Clock()
+        with _patched(sw, schedule_refresh=_RefreshRec(), time=clock), \
+                _patched(t, schedule_refresh=_RefreshRec(), time_mod=clock):
+            asyncio.run(switch.async_turn_on())
+            stale_poll(data)                       # the re-read says still off
+            clock.now += 59
+            asyncio.run(end.async_set_value(dtime(16, 0)))
+            clock.now += 2                         # the hold has lapsed
+            asyncio.run(end.async_set_value(dtime(17, 0)))
+        sent = [(c[0], c[1] if call == "slot_2" else c[1]["command"]) for c in api.calls]
+        assert sent == [(call, "start"), (call, "start"), (call, "stop")], (caps, api.calls)
+
+
+def test_the_slot_2_times_refuse_what_the_app_could_not_send():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    t = load("time")
+    api_mod = load("api")
+    api = _Api()
+    hass, b = _bundle(_status(sched=_slot_2("1", window=False)), api=api, caps=_SLOT_2_CAPS)
+    start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    assert start.native_value is None
+    e = _expect_error(start.async_set_value(dtime(23, 0)))
+    assert "set the start and end once in the Geely app" in str(e), e
+    hass, b = _bundle(_status(sched=_slot_2("1")), api=api, caps=_SLOT_2_CAPS)
+    start = _quiet(t.GeelyScheduledChargingTime(hass, b, "start"))
+    e = _expect_error(start.async_set_value(dtime(17, 0)))
+    assert "can't be the same" in str(e), e
+    assert api.calls == []
+    for err, text in ((api_mod.GeelyControlError("8070", "busy"), "Scheduled Charging time: "),
+                      (RuntimeError("socket closed"), "time failure: socket closed")):
+        hass, b = _bundle(_status(sched=_slot_2("1")), api=_Api(raise_=err), caps=_SLOT_2_CAPS)
+        end = _quiet(t.GeelyScheduledChargingTime(hass, b, "end"))
+        with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+            e = _expect_error(end.async_set_value(dtime(6, 0)))
+        assert text in str(e), e
+        assert end._optimistic_value is None
+
+
+# ------------------------------------------------------- the session left out ---
+# An error raised outside the client - here a socket's that repeats what the
+# request sent - was never scrubbed where it was raised. The toast, the log
+# line and the traceback Home Assistant prints at debug quote it through the
+# client (a real GeelyApi's without_secrets, holding invented values).
+
+def _session_api(words, quote):
+    api = _Api(raise_=OSError(words))
+    api.without_secrets = quote
+    return api
+
+
+def _logged_error(lines, where):
+    errors = [text for level, text in lines if level >= logging.ERROR]
+    assert any(f"failed (OSError at {where}:" in text for text in errors), errors
+
+
+def test_a_failed_switch_command_is_quoted_without_the_session():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    from test_init_lifecycle import _quoted_failure, _real_quoter
+    sw = load("switch")
+    quote, secret, words = _real_quoter()
+    cases = (
+        (lambda h, b: sw.GeelySwitch(h, b, *_switch_def(sw, "charging")[:-1]),
+         "Geely RCS", {}, {}),
+        (sw.GeelyGCleanSwitch, "Geely G-Clean", {}, {}),
+        (sw.GeelyDefrostSwitch, "Geely Defrost", {}, {}),
+        (sw.GeelyScheduledChargingSwitch, "Geely Scheduled Charging",
+         {"rbcStartTime": "23:00"}, {}),
+        (sw.GeelyScheduledChargingSwitch, "Geely Scheduled Charging",
+         _slot_2("2"), _SLOT_2_CAPS),
+        (sw.GeelyWindowVentilationSwitch, "Geely Window Ventilation", {}, {}),
+    )
+    rec = _RefreshRec()
+    for build, label, sched, caps in cases:
+        hass, b = _bundle(_status(sched=sched), api=_session_api(words, quote), caps=caps)
+        ent = _quiet(build(hass, b))
+        with _patched(sw, schedule_refresh=rec, time=_Clock()):
+            e, lines = _quoted_failure(ent.async_turn_on, secret)
+        assert f"{label} failure: denied for " in str(e), (label, e)
+        assert f"...{FAKE_VIN[-4:]}" in str(e), (label, e)
+        _logged_error(lines, "switch.py")
+    assert rec.calls == [], "a failed command must not schedule a refresh"
+
+
+def test_a_switch_answer_reaches_the_debug_log_without_the_session():
+    """redact() goes by key name; an answer worded around what was sent
+    reached the debug line whole."""
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    from test_init_lifecycle import _Lines, _quoted_clean, _real_quoter
+    sw = load("switch")
+    quote, secret, words = _real_quoter()
+    api = _Api()
+    api.without_secrets = quote
+    api.control = lambda *a, **k: {"code": "1000", "message": words}
+    hass, b = _bundle(_status(), api=api)
+    ent = _quiet(sw.GeelyDefrostSwitch(hass, b))
+    root = logging.getLogger()
+    handler, old = _Lines(), root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        with _patched(sw, schedule_refresh=_RefreshRec(), time=_Clock()):
+            asyncio.run(ent.async_turn_on())
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old)
+    said = [text for _, text in handler.lines if "response=" in text]
+    assert said and "denied for " in said[0], handler.lines
+    for _, text in handler.lines:
+        _quoted_clean(text, secret)
+
+
+def test_a_failed_seat_command_is_quoted_without_the_session():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    from test_init_lifecycle import _quoted_failure, _real_quoter
+    sel = load("select")
+    quote, secret, words = _real_quoter()
+    hass, b = _bundle(_status(), api=_session_api(words, quote))
+    ent = _seat(sel, hass, b, "seat_vent_driver")
+    with _patched(sel, schedule_refresh=_RefreshRec()):
+        e, lines = _quoted_failure(
+            lambda: ent.async_select_option(sel.CLIMATE_SEAT_LEVELS[1]), secret)
+    assert "Geely seat vent failure: denied for " in str(e), e
+    assert ent._optimistic_option is None
+    _logged_error(lines, "select.py")
+
+
+def test_a_failed_charging_time_is_quoted_without_the_session():
+    if not have_homeassistant():
+        skip("homeassistant not installed")
+    from test_init_lifecycle import _quoted_failure, _real_quoter
+    t = load("time")
+    quote, secret, words = _real_quoter()
+    for sched, caps in (({"rbcStartTime": "23:00", "rbcEndTime": "07:00",
+                          "bcCycleActive": "true"}, {}),
+                        (_slot_2("1"), _SLOT_2_CAPS)):
+        hass, b = _bundle(_status(sched=sched), api=_session_api(words, quote), caps=caps)
+        end = _quiet(t.GeelyScheduledChargingTime(hass, b, "end"))
+        with _patched(t, schedule_refresh=_RefreshRec(), time_mod=_Clock()):
+            e, lines = _quoted_failure(lambda: end.async_set_value(dtime(6, 0)), secret)
+        assert "Geely Scheduled Charging time failure: denied for " in str(e), (caps, e)
+        assert end._optimistic_value is None
+        _logged_error(lines, "time.py")

@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tooling
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Browser automation artifacts (page snapshots, console logs)
+.playwright-mcp/
+
+# Serena local project config
+.serena/
+
+# Local European app identity.
+geely_eu_app_keys*.json
+
+# Local app keys for an original-login region (docs/LOCAL-REGION-KEYS.md).
+geely_region_keys*.json

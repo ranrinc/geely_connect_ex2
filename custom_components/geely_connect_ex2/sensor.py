@@ -1,0 +1,1475 @@
+"""Sensors for Geely (international).
+
+Reads from coordinator.data, which is the `data` block of
+GET /remote-control/vehicle/status/{VIN}. Live keys are nested under
+`vehicleStatus.{basicVehicleStatus|additionalVehicleStatus.{...}}`.
+The server sends every numeric value as a string - we coerce here.
+"""
+# -----------------------------------------------------------------------------
+# Portions of this file - the reverse-engineered Geely protocol / field mappings
+# (the parts that required protocol research) - are derived from
+# nitaybz/geely-global-ha, used under the MIT License. See NOTICE.txt.
+# Original framework, security hardening and transport are our own work.
+# -----------------------------------------------------------------------------
+from __future__ import annotations
+
+import re
+from datetime import timedelta
+from typing import Any
+
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import (
+    PERCENTAGE,
+    UnitOfElectricCurrent,
+    UnitOfElectricPotential,
+    UnitOfLength,
+    UnitOfPower,
+    UnitOfSpeed,
+    UnitOfTemperature,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as _dt_util
+from homeassistant.util.unit_conversion import DistanceConverter
+
+from .const import (
+    CONF_BATTERY_KWH,
+    CONF_EXTERIOR_TEMP_OFFSET,
+    CONF_FULL_EXPOSURE,
+    DOMAIN,
+)
+from .helpers import minutes_or_none as _minutes_or_none
+from .helpers import walk as _walk
+from .helpers import speed_is_stale
+from .helpers import exterior_temp_is_stale
+
+# Long-term statistics: measurement for live values, total_increasing for odo.
+_MEASUREMENT_KEYS = {
+    "battery", "range", "interior_temp", "exterior_temp", "speed",
+    "altitude",
+    "12v_battery", "12v_voltage", "avg_consumption", "avg_speed",
+    "time_to_full_min",
+    "days_to_service", "distance_to_service",
+    "trip_meter", "trip_meter_2",
+    "power_consumption_trip",
+}
+_TOTAL_INCREASING_KEYS = {"total_mileage"}
+
+# Shorthand for nested status branches
+_BASIC  = ("vehicleStatus", "basicVehicleStatus")
+_ADD    = ("vehicleStatus", "additionalVehicleStatus")
+_MAINT  = (*_ADD, "maintenanceStatus")
+_EV     = (*_ADD, "electricVehicleStatus")
+_CLIM   = (*_ADD, "climateStatus")
+_SAFE   = (*_ADD, "drivingSafetyStatus")
+_RUN    = (*_ADD, "runningStatus")
+_STATE  = ("_state",)
+
+_ALARM_MAP = {
+    "0": "Disarmed", 0: "Disarmed",
+    "1": "Armed",    1: "Armed",
+}
+_OK_WARN_MAP = {
+    "0": "OK", 0: "OK",
+    "1": "Alert", 1: "Alert",
+    "2": "Alert", 2: "Alert",
+}
+
+# Value mappers for sensors that should display a readable label instead
+# of the raw numeric/string code from the API.
+_CHARGER_CONNECTION_MAP = {
+    "0": "Disconnected", 0: "Disconnected",
+    "1": "Plugged in",   1: "Plugged in",
+    "2": "Plugged in",   2: "Plugged in",
+    "3": "Charging",     3: "Charging",
+}
+
+# Derived from the map above rather than restated: the codes that mean the car
+# is actually taking charge. _charge_leg gates on this, so a label change here
+# cannot leave the power sensor believing something different.
+_CHARGING_CODES = frozenset(
+    code for code, label in _CHARGER_CONNECTION_MAP.items() if label == "Charging"
+)
+
+# Two encodings, because real cars use the second one and nothing here knew it.
+#
+# 0/1 came with the original field mapping and no car has been seen reporting
+# either, so they stay rather than being removed on an absence.
+#
+# 3/9 are measured (#41): an owner watched the brake and read 3 engaged, 9
+# released. 3 is corroborated by a second EX5 whose diagnostics were attached
+# to #20 - parked, `engineStatus: engine_off`, `electricParkBrakeStatus: "3"`,
+# which is the state a parked car is in.
+#
+# An unmapped code deliberately falls through to the raw value (see _coerce),
+# so a car using a third encoding shows a number somebody can report rather
+# than a label invented for it. That is also why this stays a sensor and not a
+# binary sensor: with two codes known out of an unknown set, "not engaged"
+# cannot honestly mean released - the same trap #13 fell into by reading
+# parkComfortState as a flag.
+_PARK_BRAKE_MAP = {
+    "0": "Released", 0: "Released",
+    "1": "Engaged",  1: "Engaged",
+    "9": "Released", 9: "Released",
+    "3": "Engaged",  3: "Engaged",
+}
+
+_ENGINE_STATE_MAP = {
+    "engine_off":     "Off",
+    "engine_running": "Running",
+    "running":        "Running",
+    "off":            "Off",
+    "1":              "Running", 1: "Running",
+    "0":              "Off",     0: "Off",
+}
+
+# Icon overrides per sensor key (entries with explicit device_class get
+# auto-icons from HA, but a few sensors look better with a custom icon).
+_SENSOR_ICONS: dict[str, str] = {
+    "time_to_full_min":  "mdi:battery-charging",
+    "charger_connected": "mdi:ev-plug-type2",
+    "12v_battery":       "mdi:car-battery",
+    "12v_voltage":       "mdi:car-battery",
+    "avg_consumption":   "mdi:lightning-bolt",
+    "trip_meter":        "mdi:map-marker-distance",
+    "avg_speed":         "mdi:speedometer-medium",
+    "engine_state":      "mdi:engine",
+    "park_brake":        "mdi:car-brake-parking",
+    "days_to_service":     "mdi:calendar-clock",
+    "distance_to_service": "mdi:road-variant",
+    "power_consumption_trip": "mdi:lightning-bolt-outline",
+    "vehicle_alarm": "mdi:shield-car",
+    "service_warning": "mdi:wrench-clock",
+    "srs_status": "mdi:airbag",
+    "window_close_reminder": "mdi:window-open-variant",
+    "power_mode": "mdi:power-settings",
+}
+
+_ENERGY_DISTANCE = getattr(SensorDeviceClass, "ENERGY_DISTANCE", None)
+
+
+# (key, friendly_name, dotted-path, unit, device_class, value_type, value_map?)
+SENSOR_SPECS: tuple[tuple, ...] = (
+    ("battery",             "Battery",              (*_EV,    "chargeLevel"),                          PERCENTAGE,                       SensorDeviceClass.BATTERY,     "float", None),
+    ("range",               "Electric Range",       (*_EV,    "distanceToEmptyOnBatteryOnly"),         UnitOfLength.KILOMETERS,          SensorDeviceClass.DISTANCE,    "int",   None),
+    ("total_mileage",       "Total Mileage",        (*_MAINT, "odometer"),                             UnitOfLength.KILOMETERS,          SensorDeviceClass.DISTANCE,    "float", None),
+    ("interior_temp",       "Interior Temperature", (*_CLIM,  "interiorTemp"),                         UnitOfTemperature.CELSIUS,        SensorDeviceClass.TEMPERATURE, "float", None),
+    ("exterior_temp",       "Exterior Temperature", (*_CLIM,  "exteriorTemp"),                         UnitOfTemperature.CELSIUS,        SensorDeviceClass.TEMPERATURE, "float", None),
+    ("speed",               "Speed",                (*_BASIC, "speed"),                                UnitOfSpeed.KILOMETERS_PER_HOUR,  SensorDeviceClass.SPEED,       "float", None),
+    ("altitude",            "Altitude",             (*_BASIC, "position", "altitude"),                 UnitOfLength.METERS,              SensorDeviceClass.DISTANCE,    "float", None),
+    ("engine_state",        "Engine State",         (*_BASIC, "engineStatus"),                         None,                             None,                          "map",   _ENGINE_STATE_MAP),
+    ("park_brake",          "Park Brake",           (*_SAFE,  "electricParkBrakeStatus"),              None,                             None,                          "map",   _PARK_BRAKE_MAP),
+    ("charger_connected",   "Charger Connection",   (*_EV,    "statusOfChargerConnection"),            None,                             None,                          "map",   _CHARGER_CONNECTION_MAP),
+    ("time_to_full_min",    "Time To Full Charge",  (*_EV,    "timeToFullyCharged"),                   "min",                            None,                          "minutes", None),
+    ("12v_battery",         "12V Battery",          (*_MAINT, "mainBatteryStatus", "chargeLevel"),     PERCENTAGE,                       None,                          "float", None),
+    ("12v_voltage",         "12V Voltage",          (*_MAINT, "mainBatteryStatus", "voltage"),         UnitOfElectricPotential.VOLT,     SensorDeviceClass.VOLTAGE,     "float", None),
+    ("avg_consumption",     "Average Consumption",  (*_EV,    "averPowerConsumption"),                 "kWh/100km",                      _ENERGY_DISTANCE,              "float", None),
+    ("trip_meter",          "Trip Meter",           (*_RUN,   "tripMeter1"),                           UnitOfLength.KILOMETERS,          SensorDeviceClass.DISTANCE,    "float", None),
+    ("trip_meter_2",        "Trip Meter 2",         (*_RUN,   "tripMeter2"),                           UnitOfLength.KILOMETERS,          SensorDeviceClass.DISTANCE,    "float", None),
+    ("avg_speed",           "Average Speed",        (*_RUN,   "avgSpeed"),                             UnitOfSpeed.KILOMETERS_PER_HOUR,  SensorDeviceClass.SPEED,       "float", None),
+    ("days_to_service",     "Days To Service",      (*_MAINT, "daysToService"),                        "d",                              None,                          "int",   None),
+    ("distance_to_service", "Distance To Service",  (*_MAINT, "distanceToService"),                    UnitOfLength.KILOMETERS,          SensorDeviceClass.DISTANCE,    "int",   None),
+    ("power_consumption_trip", "Trip Consumption",   (*_EV,    "averTraPowerConsumption"),              "kWh/100km",                      _ENERGY_DISTANCE,              "float", None),
+    ("vehicle_alarm",          "Vehicle Alarm",      (*_SAFE,  "vehicleAlarm"),                         None,                             None,                          "map",   _ALARM_MAP),
+    ("service_warning",        "Service Warning",    (*_MAINT, "serviceWarningStatus"),                 None,                             None,                          "map",   _OK_WARN_MAP),
+    ("srs_status",             "SRS Airbag Status",  (*_SAFE,  "srsStatus"),                            None,                             None,                          "map",   _OK_WARN_MAP),
+    ("window_close_reminder",  "Window Close Reminder", (*_CLIM, "winCloseReminder"),                    None,                             None,                          "map",   _OK_WARN_MAP),
+    ("power_mode",             "Power Mode",         (*_STATE, "powerMode"),                            None,                             None,                          "str",   None),
+)
+
+_DIAGNOSTIC_KEYS: set[str] = {
+    "park_brake",
+    "12v_battery", "12v_voltage",
+    "avg_consumption", "trip_meter", "avg_speed",
+    "days_to_service", "distance_to_service",
+    "engine_state", "time_to_full_min", "power_consumption_trip",
+    "vehicle_alarm", "service_warning", "srs_status", "window_close_reminder", "power_mode",
+}
+
+
+
+
+def _coerce(v: Any, kind: str, value_map: dict | None = None) -> Any:
+    if v is None or v == "":
+        return None
+    try:
+        if kind == "int":
+            return int(float(v))
+        if kind == "float":
+            return float(v)
+        if kind == "map" and value_map is not None:
+            return value_map.get(v, value_map.get(str(v), v))
+        if kind == "minutes":
+            return _minutes_or_none(v)
+    except (TypeError, ValueError):
+        return None
+    return v
+
+
+_PRECISION_BY_UNIT: dict[str, int] = {
+    PERCENTAGE: 0,
+    UnitOfLength.KILOMETERS: 1,
+    UnitOfTemperature.CELSIUS: 1,
+    UnitOfSpeed.KILOMETERS_PER_HOUR: 0,
+    UnitOfLength.METERS: 0,
+    UnitOfElectricPotential.VOLT: 1,
+    UnitOfElectricCurrent.AMPERE: 1,
+    UnitOfPower.KILO_WATT: 2,
+    "kWh/100km": 1,
+    "km/kWh": 2,
+    "min": 0,
+    "d": 0,
+}
+
+
+def _display_precision(unit: str | None, kind: str) -> int | None:
+    """Decimals to display for a reading in `unit` produced by coercion `kind`.
+
+    `kind` refines the unit because one unit can carry two precisions: an
+    odometer and a remaining range are both km, but the first arrives as 96.0
+    and the second as a whole number. An int coercion cannot produce a decimal,
+    so showing one would invent precision the car never sent.
+
+    Returns None for a unitless reading - the mapped string states. Giving one a
+    precision would make Home Assistant demand a numeric state and raise on
+    "Disconnected".
+    """
+    if unit is None:
+        return None
+    if kind == "int":
+        return 0
+    return _PRECISION_BY_UNIT.get(unit)
+
+
+class _AutoPrecision(SensorEntity):
+    """Derives display precision from the unit the entity already declares.
+
+    Mixed into every numeric sensor here so the rule lives once. The
+    alternative - `_attr_suggested_display_precision` on each class - is the
+    same decision restated a dozen times, and the copies drift: the one class
+    somebody forgets is the one whose graph shows float noise.
+
+    Home Assistant looks this up through a property, so computing it costs
+    nothing at construction and needs no ordering against unit assignment.
+    """
+
+    #: The same coercion kind `_coerce` takes - the spec-driven sensor sets it
+    #: from its spec row, and a derived sensor declares it. "int" on a whole
+    #: number keeps a km reading from being shown as "136.0 km".
+    _value_kind: str = "float"
+
+    @property
+    def suggested_display_precision(self) -> int | None:
+        # Home Assistant applies a suggested precision to the *display* unit:
+        # the suggested unit when one is set, else the native unit. The
+        # curated tire sensors report native kPa but display the setup choice,
+        # so keying off the native unit would hand a psi or bar reading kPa's
+        # zero decimals - "2 bar" cannot tell a flat tire from a full one.
+        unit = (self.suggested_unit_of_measurement
+                or self.native_unit_of_measurement)
+        return _display_precision(unit, self._value_kind)
+
+
+# Spec keys that only mean something on a car with a socket - see
+# Verdict.charges in propulsion.py. A non-plug hybrid or a petrol car gets
+# neither the tiles nor the forever-unavailable states they would carry.
+_PLUG_ONLY_KEYS = frozenset({"charger_connected", "time_to_full_min"})
+
+# The four raw fields the charge-rate resolver owns - suppressed from full
+# exposure only while the resolver sensors exist to cover them.
+_CHARGE_LEG_PATHS = frozenset(
+    ".".join((*_EV, k))
+    for k in ("chargeUAct", "chargeIAct", "dcChargeUAct", "dcChargeIAct"))
+
+
+_MAX_FLATTEN_DEPTH = 12   # deeper than any real status payload nests
+_MAX_LIST_ITEMS = 64      # indexed list entries kept per list
+
+
+def _flatten(obj: Any, prefix: str = "", depth: int = 0) -> dict[str, Any]:
+    """Flatten a nested status dict into {dotted.path: scalar}. Lists are
+    indexed. Only scalar leaves (str/int/float/bool) are kept.
+
+    Bounded on purpose: the payload is server JSON, and a few KB of nesting is
+    enough to blow CPython's recursion limit. Since this runs during platform
+    setup, an unbounded recurse would take every sensor down with it."""
+    out: dict[str, Any] = {}
+    if depth > _MAX_FLATTEN_DEPTH:
+        return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            out.update(_flatten(v, key, depth + 1))
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj[:_MAX_LIST_ITEMS]):
+            out.update(_flatten(v, f"{prefix}.{i}", depth + 1))
+    else:
+        if obj is not None and obj != "":
+            out[prefix] = obj
+    return out
+
+
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _prettify(path: str) -> str:
+    """Human label from a dotted path: use the last 1-2 segments, spaced."""
+    segments = [p for p in path.split(".") if not p.isdigit()]
+    tail = segments[-1] if segments else path
+    # camelCase / snake_case -> spaced Title-ish, keep it readable but raw.
+    spaced = _CAMEL_BOUNDARY.sub(" ", tail).replace("_", " ")
+    return spaced[:1].upper() + spaced[1:]
+
+
+# A value the cloud sends in place of a reading, on a car whose catalogue
+# declares the E2's charging scheme (#129). There `daysToService` is a constant
+# 1 beside `serviceWarningStatus` 0 (#130), while one owner's car showed about
+# 220 days at the time. In #72, another E2's diagnostics held 1 for 46 days
+# while its odometer went from 532 to 3,883 km and `distanceToService` counted
+# down with it. An EX2 Max's file read 1 as well. So on these cars a 1 reads
+# unknown, and a real 1 is hidden only for as long as it lasts.
+_E2_PLACEHOLDERS: dict[str, Any] = {"days_to_service": 1}
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add_entities: AddEntitiesCallback) -> None:
+    bundle = hass.data[DOMAIN][entry.entry_id]
+    coordinator = bundle["coordinator"]
+    vin = bundle["vin"]
+    device_name = bundle.get("device_name") or f"Geely ({vin})"
+    try:
+        battery_kwh = float(entry.options.get(CONF_BATTERY_KWH)
+                            or entry.data.get(CONF_BATTERY_KWH) or 0.0)
+    except (TypeError, ValueError):
+        battery_kwh = 0.0
+
+    try:
+        ext_offset = float(entry.options.get(CONF_EXTERIOR_TEMP_OFFSET)
+                           or entry.data.get(CONF_EXTERIOR_TEMP_OFFSET) or 0.0)
+    except (TypeError, ValueError):
+        ext_offset = 0.0
+
+    verdict = bundle.get("propulsion")
+    charges = verdict.charges if verdict else True
+    placeholders = (_E2_PLACEHOLDERS
+                    if (bundle.get("capabilities") or {}).get("charging.code_3_is_plugged")
+                    else {})
+
+    add_entities(GeelySensor(coordinator, vin, device_name, *spec,
+                             value_offset=(ext_offset if spec[0] == "exterior_temp"
+                                           else 0.0),
+                             placeholder=placeholders.get(spec[0]))
+                 for spec in SENSOR_SPECS
+                 if charges or spec[0] not in _PLUG_ONLY_KEYS)
+
+    add_entities([
+        GeelyEfficiencySensor(coordinator, vin, device_name),
+        GeelyLastUpdatedSensor(coordinator, vin, device_name),
+        GeelyFullRangeSensor(coordinator, vin, device_name, battery_kwh),
+        GeelyCarReportedAtSensor(coordinator, vin, device_name),
+        GeelySystemAlertsSensor(coordinator, vin, device_name, bundle.get("capabilities") or {}),
+        GeelyLastTripSensor(coordinator, vin, device_name),
+        GeelyTripInProgressSensor(coordinator, vin, device_name),
+        *((GeelyChargeCompleteSensor(coordinator, vin, device_name),
+           GeelyChargePowerSensor(coordinator, vin, device_name),
+           GeelyChargeCurrentSensor(coordinator, vin, device_name),
+           GeelyChargeVoltageSensor(coordinator, vin, device_name),
+           GeelyDCChargeCurrentSensor(coordinator, vin, device_name),
+           GeelyDCChargeVoltageSensor(coordinator, vin, device_name),
+           GeelyPackPowerSensor(coordinator, vin, device_name))
+          if charges else ()),
+    ])
+
+    if not (entry.options.get(CONF_FULL_EXPOSURE)
+            or entry.data.get(CONF_FULL_EXPOSURE, False)):
+        return
+
+    curated: set[str] = {".".join(spec[2]) for spec in SENSOR_SPECS
+                         if charges or spec[0] not in _PLUG_ONLY_KEYS}
+    if charges:
+        curated |= _CHARGE_LEG_PATHS
+    curated.add(CHARGING_VERDICT_KEY)
+
+    known: set[str] = set()
+
+    def _discover_and_add() -> None:
+        data = coordinator.data or {}
+        flat = _flatten(data)
+        new_entities = []
+        for path, _val in flat.items():
+            if path in known or path in curated:
+                continue
+            known.add(path)
+            new_entities.append(GeelyRawSensor(coordinator, vin, device_name, path))
+        if new_entities:
+            add_entities(new_entities)
+
+    _discover_and_add()
+    entry.async_on_unload(coordinator.async_add_listener(_discover_and_add))
+
+
+class GeelySensor(CoordinatorEntity, _AutoPrecision):
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator, vin: str, device_name: str,
+                 key: str, friendly_name: str, path: tuple[str, ...],
+                 unit: str | None, device_class: SensorDeviceClass | None,
+                 kind: str, value_map: dict | None = None,
+                 value_offset: float = 0.0,
+                 placeholder: Any = None) -> None:
+        super().__init__(coordinator)
+        self._key = key
+        self._path = path
+        self._value_kind = kind
+        self._value_map = value_map
+        self._value_offset = value_offset
+        self._placeholder = placeholder
+        self._attr_unique_id = f"geely_{vin}_{key}"
+        self._attr_name = friendly_name
+        if unit is not None:
+            self._attr_native_unit_of_measurement = unit
+        if device_class is not None:
+            self._attr_device_class = device_class
+        if key in _MEASUREMENT_KEYS:
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+        elif key in _TOTAL_INCREASING_KEYS:
+            self._attr_state_class = SensorStateClass.TOTAL_INCREASING
+        icon = _SENSOR_ICONS.get(key)
+        if icon:
+            self._attr_icon = icon
+        if key in _DIAGNOSTIC_KEYS:
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)},
+            manufacturer="Geely",
+            name=device_name,
+        )
+
+    @property
+    def extra_state_attributes(self):
+        """How old this reading is, on the two entities people check by hand.
+
+        A parked Geely stops reporting and the cloud keeps serving its last
+        snapshot, so a temperature can be hours stale while the entity looks
+        live - an owner graphed both of his sitting flat for fourteen hours
+        against two real sensors (#24). Every field in the payload ages together,
+        but these are the two anyone compares against a thermometer, so the age
+        belongs where they will see it.
+        """
+        if self._key not in ("interior_temp", "exterior_temp"):
+            return None
+        at = _reported_at(self.coordinator.data or {})
+        if at is None:
+            return None
+        age = (_dt_util.utcnow() - at).total_seconds() / 60.0
+        return {"car_reported_at": at.isoformat(),
+                "age_minutes": round(max(age, 0.0), 1)}
+
+    @property
+    def native_value(self) -> Any:
+        v = _walk(self.coordinator.data or {}, self._path)
+        if v is None and self._key == "12v_battery":
+            v = _walk(self.coordinator.data or {}, (*_MAINT, "mainBatteryStatus", "stateOfCharge"))
+        val = _coerce(v, self._value_kind, self._value_map)
+        # A stand-in this car's cloud sends instead of a reading - see
+        # _E2_PLACEHOLDERS.
+        if (self._placeholder is not None and type(val) is type(self._placeholder)
+                and val == self._placeholder):
+            return None
+        # The car publishes exteriorTempValidity beside the reading, and a
+        # false flag means the number is whatever was last in that slot - 130
+        # on a car sitting in 25-28 °C air (#24). Gated before the offset
+        # below, because an offset applied to a disowned number only produces
+        # a wrong reading that looks deliberate.
+        if self._key == "exterior_temp" and exterior_temp_is_stale(
+                _walk(self.coordinator.data or {}, _CLIM)):
+            return None
+        # Tire pressure stays in its native kPa here; Home Assistant converts
+        # it to the unit chosen at setup. Converting it ourselves as well
+        # would apply the factor twice.
+        #
+        # value_offset is a spare part, and nothing passes one today. It was
+        # built for a per-series exterior-temperature correction that was
+        # retracted hours later, when a second car of the same platform read
+        # the field ten degrees LOW parked and ten HIGH after a drive (#11).
+        # Tested rather than deleted, so the next real calibration has a
+        # working lever instead of an untried one.
+        if self._value_offset and isinstance(val, (int, float)):
+            val = round(val + self._value_offset, 1)
+        if self._key == "speed":
+            # `speed` is published alongside `speedValidity`; when the flag is
+            # false the value is whatever the car last put there, so a stale
+            # non-zero reading would be shown as real motion. Treat it as
+            # unknown instead, the same convention `steerWhlHeatingSts` = 0
+            # uses for an unhelpful value. A trim that never reports the flag
+            # is unaffected - only an explicit falsy value gates the sensor.
+            if speed_is_stale(_walk(self.coordinator.data or {}, _BASIC)):
+                return None
+        if self._key == "charger_connected" and val == "Plugged in"                and _is_charging(self.coordinator.data or {}):
+            # DC fast charge holds the raw field at 1 for the whole session
+            # (#10), and a label that says "Plugged in" during a 90 kW charge
+            # is technically true and practically wrong.
+            return "Charging"
+        if self._key == "charger_connected" and val == "Charging"                and not _is_charging(self.coordinator.data or {}):
+            # The other way round on a 1.0-scheme car: an E2 reports 3 with
+            # the cable in and nothing flowing, and the cards lit "charging"
+            # on a full battery all night (#72). The composite has the
+            # catalogue's word on that; on every other car 3 is charging and
+            # this branch is never reached.
+            return "Plugged in"
+        return val
+
+
+class GeelyRawSensor(CoordinatorEntity, SensorEntity):
+    """Auto-generated diagnostic sensor for a single raw status field.
+
+    Created dynamically for every field the server returns that isn't already
+    exposed by a curated sensor, so nothing is hidden. Numeric-looking values
+    are shown as numbers; everything else as text.
+    """
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False  # available but off by default
+
+    def __init__(self, coordinator, vin: str, device_name: str, path: str) -> None:
+        super().__init__(coordinator)
+        self._path = path
+        self._attr_unique_id = f"geely_{vin}_raw_{path}"
+        self._attr_name = _prettify(path)
+        self._attr_icon = "mdi:information-outline"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)},
+            manufacturer="Geely",
+            name=device_name,
+        )
+
+    @property
+    def native_value(self) -> Any:
+        cur: Any = self.coordinator.data or {}
+        for seg in self._path.split("."):
+            if isinstance(cur, list):
+                try:
+                    cur = cur[int(seg)]
+                except (ValueError, IndexError):
+                    return None
+            elif isinstance(cur, dict):
+                cur = cur.get(seg)
+            else:
+                return None
+            if cur is None:
+                return None
+        # Coerce numeric strings to numbers for nicer history graphs.
+        if isinstance(cur, str):
+            s = cur.strip()
+            try:
+                return int(s)
+            except ValueError:
+                try:
+                    return float(s)
+                except ValueError:
+                    return cur[:255]
+        if isinstance(cur, (int, float, bool)):
+            return cur
+        return str(cur)[:255]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"field_path": self._path}
+
+
+# ---------------------------------------------------------------------------
+# Computed / meta sensors (our own additions - not raw server fields)
+# ---------------------------------------------------------------------------
+
+
+class GeelyEfficiencySensor(CoordinatorEntity, _AutoPrecision):
+    """Driving efficiency in km per kWh, derived from average consumption
+    (server reports kWh/100km)."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = _ENERGY_DISTANCE
+    _attr_native_unit_of_measurement = "km/kWh"
+    _attr_icon = "mdi:leaf"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_efficiency"
+        self._attr_name = "Efficiency"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        v = _walk(self.coordinator.data or {}, (*_EV, "averPowerConsumption"))
+        try:
+            c = float(v)
+        except (TypeError, ValueError):
+            return None
+        if c <= 0:
+            return None
+        return round(100.0 / c, 2)
+
+
+class GeelyLastUpdatedSensor(CoordinatorEntity, SensorEntity):
+    """When a status read last succeeded - HA shows it as a relative age."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:clock-check-outline"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._ts = None
+        self._attr_unique_id = f"geely_{vin}_last_updated"
+        self._attr_name = "Last Updated"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    def _stamp(self) -> None:
+        # A normal coordinator return can be the failure-grace snapshot.
+        # Only the status GET records successful contact, never a listener.
+        if hasattr(self.coordinator, "geely_last_successful_contact"):
+            self._ts = self.coordinator.geely_last_successful_contact
+        elif self.coordinator.last_update_success:
+            self._ts = _dt_util.utcnow()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._stamp()
+
+    def _handle_coordinator_update(self) -> None:
+        self._stamp()
+        super()._handle_coordinator_update()
+
+    @property
+    def native_value(self):
+        return self._ts
+
+
+class GeelyCarReportedAtSensor(CoordinatorEntity, SensorEntity):
+    """When the CAR last reported, as opposed to when we last asked.
+
+    `Last Updated` above is our own clock: it advances on every successful status
+    read, including reads that bring back a snapshot the car has not refreshed. The
+    difference matters more than it sounds, and #24 is why it exists.
+
+    An owner graphed his EX5's exterior and interior temperatures against two
+    real sensors over 24 hours. Both Geely lines sat perfectly flat - the outside
+    one at 35 C - from midnight until 14:00, while the real air went from 13 down
+    to 9 and back up to 19. They moved only when he shifted the car a couple of
+    metres. A parked Geely stops reporting, the cloud keeps serving the last
+    snapshot, and a poll every thirty seconds republishes it - which the recorder
+    draws as a confident flat line and any owner reads as a live measurement.
+
+    `vehicleStatus.updateTime` is the car's own stamp on that snapshot, in epoch
+    milliseconds, and nothing read it until now. When it stops advancing, every
+    value in the payload is history.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:car-clock"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_car_reported_at"
+        self._attr_name = "Car Reported At"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        return _reported_at(self.coordinator.data or {})
+
+
+def _reported_at(data: dict):
+    """The car's own snapshot time, or None if it did not send one."""
+    raw = _walk(data, ("vehicleStatus", "updateTime"))
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError):
+        return None
+    # Epoch milliseconds. A zero or a negative is a placeholder, not a moment.
+    if ms <= 0:
+        return None
+    return _dt_util.utc_from_timestamp(ms / 1000.0)
+
+
+class GeelyChargeCompleteSensor(CoordinatorEntity, SensorEntity):
+    """When charging is expected to finish, as a timestamp.
+
+    The server reports minutes remaining, which the UI renders as a bare
+    number; a timestamp reads as "in 2 hours" and can drive a notification.
+    Unknown while the car is not drawing current."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:battery-clock"
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_charge_complete"
+        self._attr_name = "Charge Complete"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        if not _is_charging(self.coordinator.data or {}):
+            # The composite, not the raw field: during the #10 DC session the
+            # raw field never said charging while timeToFullyCharged counted
+            # 60 down to 16 - a real ETA this sensor was hiding.
+            return None
+        minutes = _minutes_or_none(_walk(self.coordinator.data or {}, (*_EV, "timeToFullyCharged")))
+        if minutes is None:
+            return None
+        # Rounded to the minute so a stable estimate does not rewrite itself
+        # every poll with a few seconds of drift.
+        done = _dt_util.utcnow() + timedelta(minutes=minutes)
+        return done.replace(second=0, microsecond=0)
+
+
+class GeelyFullRangeSensor(CoordinatorEntity, _AutoPrecision):
+    """Range the car would show on a full battery, at the current efficiency.
+
+    Remaining range on its own says nothing about whether the pack is ageing or
+    the weather is costing you; extrapolated to 100% it is comparable week to
+    week. Unknown below 10% charge, where the estimate is mostly noise."""
+
+    _value_kind = "int"
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.DISTANCE
+    _attr_native_unit_of_measurement = UnitOfLength.KILOMETERS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:map-marker-path"
+
+    def __init__(self, coordinator, vin: str, device_name: str,
+                 capacity_kwh: float = 0.0) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_full_range"
+        self._attr_name = "Range At Full Charge"
+        self._capacity_kwh = capacity_kwh or 0.0
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    def _projected(self) -> float | None:
+        """The car's own remaining-range estimate, scaled to 100%.
+
+        Inherits whatever the car assumed about the driving to come, which on an
+        EX5 lands near the WLTP figure - one owner's card read 426 km while the
+        same card showed his lifetime consumption at 22.7 kWh/100 km, which on a
+        60.22 kWh pack is 265 km. Both numbers are real; they answer different
+        questions, and this one is the optimistic answer.
+        """
+        data = self.coordinator.data or {}
+        try:
+            charge = float(_walk(data, (*_EV, "chargeLevel")))
+            rng = float(_walk(data, (*_EV, "distanceToEmptyOnBatteryOnly")))
+        except (TypeError, ValueError):
+            return None
+        if charge < 10 or rng <= 0:
+            return None
+        return rng * 100.0 / charge
+
+    def _measured(self) -> float | None:
+        """Pack size x the car's own measured efficiency.
+
+        Grounded in how this car has actually been driven rather than in what it
+        hopes for, but it needs the pack size, which no payload carries and which
+        cannot be guessed: the EX5 ships 49.52, 60.22 and 68.39 kWh, and the
+        rated range then moves again with the trim's wheels and weight. So it is
+        configured, and unset means this method is simply unavailable.
+        """
+        if not self._capacity_kwh:
+            return None
+        try:
+            consumption = float(_walk(self.coordinator.data or {},
+                                      (*_EV, "averPowerConsumption")))
+        except (TypeError, ValueError):
+            return None
+        if consumption <= 0:
+            return None
+        return self._capacity_kwh * 100.0 / consumption
+
+    @property
+    def native_value(self):
+        measured = self._measured()
+        value = measured if measured is not None else self._projected()
+        return None if value is None else round(value)
+
+    @property
+    def extra_state_attributes(self):
+        """Both answers, and which one the state is.
+
+        Not decoration: the two can differ by 60% on the same car, and an owner
+        comparing this entity against the dashboard deserves to see why rather
+        than concluding the integration is broken.
+        """
+        measured = self._measured()
+        projected = self._projected()
+        return {
+            "method": "measured consumption" if measured is not None
+                      else "car estimate scaled to 100%",
+            "at_measured_consumption_km": None if measured is None else round(measured),
+            "car_estimate_scaled_km": None if projected is None else round(projected),
+            "battery_capacity_kwh": self._capacity_kwh or None,
+        }
+
+
+# The poller's verdict on charging, written into every snapshot it hands out
+# (see __init__._async_update). Entities take only the coordinator, so what
+# the catalogue says about this car's codes reaches them through the data;
+# _is_charging reads the verdict where there is one and falls back to the
+# fields, so a plain payload still answers.
+CHARGING_VERDICT_KEY = "_charging"
+
+
+def _is_charging(data: dict) -> bool:
+    """Whether the car is actually charging: the poller's verdict when the
+    snapshot carries one, else the fields alone (charging_from_fields)."""
+    verdict = data.get(CHARGING_VERDICT_KEY) if isinstance(data, dict) else None
+    if isinstance(verdict, bool):
+        return verdict
+    return charging_from_fields(data)
+
+
+def charging_from_fields(data: dict, *, code_3_is_plugged: bool = False) -> bool:
+    """Whether the car is actually charging, from either signal it gives.
+
+    `statusOfChargerConnection == 3` is the official word, and AC sessions do
+    say it. DC fast charge is another story: a 41-minute ~92 kW session on an
+    AU-market EX5 (#10) held the field at 1 - "Plugged in" - from plug to
+    unplug. The truthful DC signals in that log are the DC contactor
+    (`dcDcConnectStatus` 3 for exactly the connected window) and the *sign* of
+    the pack current: about -200 A flowing in while charging, +52 A while
+    driving, 0.5 A idle. Requiring the contactor AND a clearly negative
+    current keeps driving and plugged-idle out - the contactor alone would
+    misfire if it ever glitched during a drive, and the current alone could
+    catch regen.
+
+    `code_3_is_plugged` is the catalogue's word on a 1.0-scheme car (an E2,
+    capabilities.py): there 3 means the cable is in, and whether a charge is
+    running is `isCharging`, or a `timeToFullyCharged` still counting. Ten
+    files from one E2 (#72): idle on 100 %, idle on 58 % under a schedule,
+    charging on 59 % - 3 in all of them, `isCharging` false/false/true and
+    the minutes 0/0/155. An explicit false with no minutes left is not
+    charging; a payload that says neither keeps the code's word, as every
+    other car does. Not applied elsewhere: on a token-served Geely EM car
+    `isCharging` read false through a real charge (#88).
+    """
+    if _walk(data, (*_EV, "statusOfChargerConnection")) in _CHARGING_CODES:
+        if not code_3_is_plugged or _a_1_0_car_says_charging(data):
+            return True
+    if str(_walk(data, (*_EV, "dcDcConnectStatus"))) == "3":
+        try:
+            return float(_walk(data, (*_EV, "dcChargeIAct"))) < -0.5
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _a_1_0_car_says_charging(data: dict) -> bool:
+    """On a 1.0-scheme car with the cable in: `isCharging`, or minutes still
+    counting, say a charge is running; an explicit false says it is not; a
+    payload with neither field leaves the connection code its word."""
+    flag = str(_walk(data, (*_EV, "isCharging"))).strip().lower()
+    # minutes_or_none, not a bare float: 2047 is the car's "no estimate".
+    minutes = _minutes_or_none(_walk(data, (*_EV, "timeToFullyCharged")))
+    if flag == "true" or minutes is not None:
+        return True
+    return flag != "false"
+
+
+def _charge_leg(data: dict) -> tuple[float, float, bool] | None:
+    """The volts and amps of whichever charge leg is actually delivering power,
+    and whether that leg is the AC one - which decides the phase count below.
+
+    The car reports two independent pairs - AC (`chargeUAct` / `chargeIAct`) and
+    DC (`dcChargeUAct` / `dcChargeIAct`) - and never says which one is in use.
+    Worse, the DC pair is the pack, so it reads whether or not a charger is
+    attached, and no rule over the electrical readings alone survives contact
+    with real data:
+
+    * Voltage cannot decide: `dcChargeUAct` reports the pack voltage - 349 V on
+      the test car - while parked and unplugged, so the DC leg would always win.
+    * Current cannot either. Measured on a plugged-in, not-charging car, the AC
+      leg reads 0.2 A at 0.0 V: a sense current with no voltage behind it.
+    * Nor can the larger product. Measured while *driving*, the DC pair reports
+      pack voltage against traction current with a positive sign - 338.2 V at
+      52.4 A - so the product rule published 17.7 kW of "charging" on a car
+      running on a 233 V 8 A lead, and put that in long-term statistics.
+
+    Nor, it turned out, can the larger product be trusted even once the car
+    says it is charging: one EX5 reports `dcChargeUAct` climbing through 1575,
+    1580, 1586 while AC charging, and 1586 x 16.1 beats an honest 236.7 x 28.4
+    every time (#17). Picking the leg by apparent power published 25.5 kW on a
+    6.7 kW wallbox.
+
+    So the gate comes first - not charging reads 0 kW, because a gap in a power
+    graph is indistinguishable from a failed poll - and the leg is then chosen
+    by the DC contactor rather than by comparing the two pairs. See the rule
+    below. None only when the fields are absent.
+
+    One resolver for all three charge sensors: split across them, power could
+    report the DC leg while current reported the AC one.
+    """
+    def pair(u_key: str, i_key: str) -> tuple[float, float] | None:
+        try:
+            return (float(_walk(data, (*_EV, u_key))),
+                    float(_walk(data, (*_EV, i_key))))
+        except (TypeError, ValueError):
+            return None
+
+    ac = pair("chargeUAct", "chargeIAct")
+    dc = pair("dcChargeUAct", "dcChargeIAct")
+    if ac is None and dc is None:
+        return None
+    if not _is_charging(data):
+        return (0.0, 0.0, True)
+    # The car does say which leg is live after all: the DC contactor.
+    # Raw payloads from real sessions on two cars settle the election rule:
+    #
+    #   DC fast charge (#10):  dcDcConnectStatus 3, dcChargeIAct ~ -200 A
+    #   AC wallbox     (#17):  dcDcConnectStatus 0, chargeUAct 236.7 V at
+    #                          28.4 A (honest, matches the 6.7 kW wallbox)
+    #                          while dcChargeUAct reads a nonsense 1586.
+    #
+    # Comparing apparent power - the previous rule - let that nonsense 1586
+    # win the election during AC sessions. The contactor decides instead,
+    # with plausibility walls as backstops: no AC supply exceeds ~500 V or
+    # ~150 A, and a negative AC current is V2L discharge, not charging. The
+    # DC pair keeps its either-sign rule (charging current flows INTO the
+    # pack, about -200 A in the #10 log) and reports magnitudes - within the
+    # same voltage window Pack Power uses, because the 1586 V one car sends
+    # would otherwise reach these entities by the other branch (#22).
+    dc_ok = (dc is not None and abs(dc[1]) > 0
+             and _PACK_VOLTS_MIN <= dc[0] <= _PACK_VOLTS_MAX)
+    ac_ok = ac is not None and 0 < ac[0] <= 500 and 0 < ac[1] <= 150
+    if str(_walk(data, (*_EV, "dcDcConnectStatus"))) == "3":
+        if dc_ok:
+            return (dc[0], abs(dc[1]), False)
+        if ac_ok:
+            return (*ac, True)
+        # Contactor closed but neither pair is usable. Returning the raw pair
+        # here used to publish exactly what the walls above exist to refuse -
+        # 1586 V as Charge Voltage, with a negative current behind it - while
+        # Pack Power rejected the same two numbers. Three entities disagreeing
+        # about one payload is worse than a gap.
+        return None
+    # Contactor open or absent: an AC session when the AC pair is plausible.
+    # The DC pair stays as fallback for trims that fast-charge without
+    # reporting the contactor at all.
+    if ac_ok:
+        return (*ac, True)
+    if dc_ok:
+        return (dc[0], abs(dc[1]), False)
+    return None
+
+
+def _dc_leg(data: dict) -> tuple[float, float, bool] | None:
+    """The elected leg, but only while a real DC (fast-charge) session is
+    delivering power - None the rest of the time.
+
+    Reuses the leg election above rather than re-deriving it: the DC-specific
+    sensors then light up on exactly the sessions Charging Power calls DC, and
+    stay `None` the rest of the time - which matters because the DC fields read
+    stale numbers when idle (a car parked or *driving* still reports a
+    `dcChargePileUAct` from its last fast charge). A gap beats a stale reading.
+
+    One resolver for both DC entities, for the same reason `_charge_leg` is one
+    for all three charge sensors: split across them, the current could report a
+    session the voltage called idle.
+    """
+    leg = _charge_leg(data or {})
+    return leg if leg is not None and not leg[2] else None
+
+
+# Where a single-phase supply stops and a three-phase one begins. Mains are
+# 100-250 V single-phase; three-phase is 380-415 V line-to-line, and 400 V is
+# what an EX5 reports on one (#36).
+_THREE_PHASE_VOLTS_MIN = 300.0
+_ROOT_3 = 3.0 ** 0.5
+
+
+def _ac_phases(volts: float) -> int:
+    """How many phases an AC supply at this voltage has.
+
+    Known blind spot, stated rather than papered over: a 208 V three-phase
+    supply - a North American commercial one - reads as single-phase here and
+    would be reported a third low. Nobody has sent one, and a threshold low
+    enough to catch it would wrongly multiply every 230 V household charge,
+    which is the case that IS verified (#17: 236.7 V x 28.4 A = 6.7 kW against
+    a 6.7 kW wallbox).
+    """
+    return 3 if volts >= _THREE_PHASE_VOLTS_MIN else 1
+
+
+class GeelyChargePowerSensor(CoordinatorEntity, _AutoPrecision):
+    """How fast the car is actually charging, in kW.
+
+    Not reported by the car: it sends volts and amps and leaves the product to
+    the client. Worth having as a real power entity rather than a template,
+    because it is what tells you a charge is crawling at 2 kW on a shared
+    circuit instead of the 7 kW you expected, and with device_class power it
+    feeds the energy dashboard and long-term statistics.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:lightning-bolt"
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_charge_power"
+        self._attr_name = "Charging Power"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        leg = _charge_leg(self.coordinator.data or {})
+        if leg is None:
+            return None
+        volts, amps, is_ac = leg
+        if volts <= 0 or amps <= 0:
+            return 0.0
+        # Volts x amps is the whole answer on one phase and short by root 3 on
+        # three, because the car reports the LINE voltage against ONE phase's
+        # current. Measured on an EX5 on a three-phase wallbox (#36): the car's
+        # own screen read 400 V, 14 A and 9.8 kW - numbers that do not multiply
+        # - while this entity published 5.72 kW from 400.2 V x 14.3 A and the
+        # wallbox metered 10.12 kW at the wall. root 3 x 400.2 x 14.3 = 9.91 kW,
+        # which is the car's figure and the wallbox's minus onboard losses.
+        #
+        # Only the AC leg. A DC session is one circuit into the pack, where the
+        # product is already the power - and the fixture that proves it (400 V
+        # at 125 A on a fast charger) would otherwise publish 86.6 kW.
+        watts = volts * amps
+        if is_ac and _ac_phases(volts) == 3:
+            watts *= _ROOT_3
+        return round(watts / 1000.0, 2)
+
+    @property
+    def extra_state_attributes(self):
+        """Why the number is what it is - the two readings behind it, and the
+        phase count, which is the part that cannot be seen from the outside."""
+        leg = _charge_leg(self.coordinator.data or {})
+        if leg is None:
+            return None
+        volts, amps, is_ac = leg
+        return {"volts": round(volts, 1), "amps": round(amps, 1),
+                "supply": "AC" if is_ac else "DC",
+                "phases": _ac_phases(volts) if is_ac else 1}
+
+
+class GeelyChargeCurrentSensor(CoordinatorEntity, _AutoPrecision):
+    """Amps into the car - diagnostic, and the half that explains a slow charge."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.CURRENT
+    _attr_native_unit_of_measurement = UnitOfElectricCurrent.AMPERE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_charge_current"
+        self._attr_name = "Charge Current"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        leg = _charge_leg(self.coordinator.data or {})
+        return None if leg is None else round(leg[1], 1)
+
+
+class GeelyChargeVoltageSensor(CoordinatorEntity, _AutoPrecision):
+    """Volts at the charge port - diagnostic, the other half of the power."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.VOLTAGE
+    _attr_native_unit_of_measurement = UnitOfElectricPotential.VOLT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_charge_voltage"
+        self._attr_name = "Charge Voltage"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        leg = _charge_leg(self.coordinator.data or {})
+        return None if leg is None else round(leg[0], 1)
+
+
+class GeelyDCChargeCurrentSensor(CoordinatorEntity, _AutoPrecision):
+    """Amps flowing in during a DC fast charge - `dcChargeIAct`, as a magnitude.
+
+    The AC/DC "Charge Current" entity already shows this while a DC session is
+    live; this one is the DC-only view, blank on AC and idle, so a dashboard can
+    show the fast-charge current on its own. Gated on the same DC verdict Charging
+    Power uses, so it never publishes the stale idle value the field carries.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.CURRENT
+    _attr_native_unit_of_measurement = UnitOfElectricCurrent.AMPERE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:current-dc"
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_dc_charge_current"
+        self._attr_name = "DC Charge Current"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        # Read the magnitude off the elected leg rather than the raw field: the
+        # leg is only DC when dcChargeIAct already parsed, so there is no second
+        # failure mode to guard here.
+        leg = _dc_leg(self.coordinator.data or {})
+        return None if leg is None else round(leg[1], 1)
+
+
+class GeelyDCChargeVoltageSensor(CoordinatorEntity, _AutoPrecision):
+    """The DC charger's own output voltage - `dcChargePileUAct`.
+
+    Deliberately the *pile* (charger) voltage, not `dcChargeUAct`: that one is
+    the pack, which the AC/DC Charge Voltage entity already reports and which a
+    car can send mis-scaled (1586 V, #17). The pile field is what the fast
+    charger says it is delivering. Same DC gate and the same plausibility window,
+    so an absent or nonsensical reading is a gap, not a wrong number.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.VOLTAGE
+    _attr_native_unit_of_measurement = UnitOfElectricPotential.VOLT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:current-dc"
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_dc_charge_voltage"
+        self._attr_name = "DC Charge Voltage"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        data = self.coordinator.data or {}
+        if _dc_leg(data) is None:
+            return None
+        try:
+            volts = float(_walk(data, (*_EV, "dcChargePileUAct")))
+        except (TypeError, ValueError):
+            return None
+        if not _PACK_VOLTS_MIN <= volts <= _PACK_VOLTS_MAX:
+            return None
+        return round(volts, 1)
+
+
+# The window a real traction pack's voltage can occupy. Below is a reading
+# that cannot power a car; above is not a pack voltage at all. Used to reject
+# the mis-scaled dcChargeUAct one car sends during AC charging (#17, #22).
+_PACK_VOLTS_MIN = 100.0
+_PACK_VOLTS_MAX = 900.0
+
+
+class GeelyPackPowerSensor(CoordinatorEntity, _AutoPrecision):
+    """The pack's own power flow in kW, signed: positive out, negative in.
+
+    The DC pair (`dcChargeUAct` / `dcChargeIAct`) is not a charge leg at all -
+    it is the pack, and it reads whether or not a charger is attached. Measured
+    on the test car: 338.2 V at +52.4 A while driving (17.7 kW leaving the pack)
+    and 346.7 V at -4.4 A while charging from a 233 V lead (1.5 kW entering it,
+    the 1.8 kW at the wall less the onboard charger's losses and the 12 V
+    auxiliaries).
+
+    That is the power flow the car's own dashboard shows, so it is worth an
+    entity - but not the Charging Power one, which is about the wall. Keeping
+    the car's sign convention rather than inverting it means there is one
+    answer to "which way is positive", and it is the car's.
+
+    Ungated: the flow is real whether or not a charger is connected, which is
+    the whole point of separating it from the charge sensors.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:current-dc"
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"geely_{vin}_pack_power"
+        self._attr_name = "Pack Power"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    @property
+    def native_value(self):
+        data = self.coordinator.data or {}
+        try:
+            volts = float(_walk(data, (*_EV, "dcChargeUAct")))
+            amps = float(_walk(data, (*_EV, "dcChargeIAct")))
+        except (TypeError, ValueError):
+            return None
+        # A traction pack lives between roughly 250 V (a flat 400 V-class
+        # pack) and 800 V (a full 800 V-class one); the window enforced here is
+        # wider on purpose - 100 to 900 - so an unfamiliar pack chemistry is
+        # not called impossible on our say-so. One car reports
+        # dcChargeUAct climbing through 1575, 1580, 1586 while AC charging
+        # (#17), which multiplied out to a -25 kW pack flow on a 6.7 kW
+        # wallbox (#22) - and this entity feeds long-term statistics, so a
+        # fabricated number is worse than a gap. Unknown beats invented.
+        if not _PACK_VOLTS_MIN <= volts <= _PACK_VOLTS_MAX:
+            return None
+        return round(volts * amps / 1000.0, 2)
+
+
+def _engine_running(data: dict) -> bool | None:
+    """True while the car is on, None when it has not said.
+
+    The server reports this field in several shapes across firmware, so it
+    goes through the same map the Engine State sensor uses."""
+    raw = _walk(data or {}, (*_BASIC, "engineStatus"))
+    if raw is None:
+        return None
+    mapped = _ENGINE_STATE_MAP.get(raw)
+    if mapped is None and isinstance(raw, str):
+        # The new platform spells it engine-running / engine-off. The poller's
+        # driving test reads the hyphen the same way; here it did not, so on a
+        # Geely EM entry the trip sensors never saw a drive start or end.
+        mapped = _ENGINE_STATE_MAP.get(raw.strip().lower().replace("-", "_"))
+    if mapped is None:
+        return None
+    return mapped == "Running"
+
+
+def _odometer(data: dict) -> float | None:
+    try:
+        km = float(_walk(data or {}, (*_MAINT, "odometer")))
+    except (TypeError, ValueError):
+        return None
+    return km if km > 0 else None
+
+
+class _GeelyTripBase(CoordinatorEntity, _AutoPrecision, RestoreSensor):
+    """Shared bookkeeping for the two trip sensors.
+
+    The car's own tripMeter1 is the trip meter A on the dash - the driver
+    resets it by hand and it has nothing to do with a single journey, which
+    is why it can read 0 while you are driving. These two work the distance
+    out from the odometer instead: note where it stood when the engine came
+    on, and read it again when the engine goes off.
+
+    State is restored across restarts, so a Home Assistant reboot mid-journey
+    does not lose the trip that was in progress."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.DISTANCE
+    _attr_native_unit_of_measurement = UnitOfLength.KILOMETERS
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator)
+        self._start_km: float | None = None
+        self._last_trip: float | None = None
+        self._was_running: bool | None = None
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_state()) is not None:
+            attrs = last.attributes or {}
+            self._start_km = attrs.get("trip_start_odometer")
+            self._was_running = attrs.get("engine_was_running")
+
+        # Read the distance back through the sensor channel, not from
+        # `last.state`. A DISTANCE sensor's state is written in the display
+        # unit, so on a miles install restoring it as kilometres shrank the
+        # trip by a factor of 1.609 on every restart, compounding.
+        self._last_trip = None
+        if (stored := await self.async_get_last_sensor_data()) is not None:
+            value, unit = stored.native_value, stored.native_unit_of_measurement
+            if value is not None:
+                try:
+                    km = float(value)
+                except (TypeError, ValueError):
+                    km = None
+                else:
+                    if unit and unit != UnitOfLength.KILOMETERS:
+                        km = DistanceConverter.convert(
+                            km, unit, UnitOfLength.KILOMETERS
+                        )
+                self._last_trip = km
+
+    def _advance(self) -> None:
+        """Fold the newest poll into the trip bookkeeping.
+
+        Called from both sensors, so whichever updates first does the work
+        and the other sees the same numbers."""
+        data = self.coordinator.data or {}
+        running = _engine_running(data)
+        km = _odometer(data)
+        if running is None or km is None:
+            return                       # nothing to learn from this poll
+        if running and not self._was_running:
+            self._start_km = km          # journey started
+        elif not running and self._was_running and self._start_km is not None:
+            covered = km - self._start_km
+            # A negative or absurd delta means the odometer was misreported,
+            # not that the car drove backwards - keep the previous trip.
+            if 0 <= covered < 2000:
+                self._last_trip = round(covered, 1)
+            self._start_km = None        # journey over
+        self._was_running = running
+
+
+class GeelyLastTripSensor(_GeelyTripBase):
+    """How far the last completed journey went.
+
+    Unknown until the car has been driven once with the integration running -
+    there is no way to learn a journey that finished before we were watching."""
+
+    _attr_icon = "mdi:map-marker-path"
+    # Without this Home Assistant records no long-term statistics at all, so a
+    # graph of trip lengths would empty out at the recorder purge window.
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator, vin, device_name)
+        self._attr_unique_id = f"geely_{vin}_last_trip"
+        self._attr_name = "Last Trip"
+
+    @property
+    def native_value(self):
+        self._advance()
+        return self._last_trip
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "trip_start_odometer": self._start_km,
+            "engine_was_running": self._was_running,
+        }
+
+
+class GeelyTripInProgressSensor(_GeelyTripBase):
+    """How far the current journey has gone so far. Zero when parked."""
+
+    _attr_icon = "mdi:car-arrow-right"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, vin: str, device_name: str) -> None:
+        super().__init__(coordinator, vin, device_name)
+        self._attr_unique_id = f"geely_{vin}_trip_in_progress"
+        self._attr_name = "Trip In Progress"
+
+    @property
+    def native_value(self):
+        self._advance()
+        if not self._was_running or self._start_km is None:
+            return 0.0
+        km = _odometer(self.coordinator.data or {})
+        if km is None:
+            return None
+        return round(max(0.0, km - self._start_km), 1)
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "trip_start_odometer": self._start_km,
+            "engine_was_running": self._was_running,
+        }
+
+
+class GeelySystemAlertsSensor(CoordinatorEntity, SensorEntity):
+    """Aggregated system notifications, alerts, and security status for the Geely Global App dropdown."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:bell-badge-outline"
+
+    def __init__(self, coordinator, vin: str, device_name: str, capabilities: dict) -> None:
+        super().__init__(coordinator)
+        self._capabilities = capabilities or {}
+        self._attr_unique_id = f"geely_{vin}_system_alerts"
+        self._attr_name = "System Alerts"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, vin)}, manufacturer="Geely", name=device_name)
+
+    def _collect_alerts(self) -> list[dict[str, str]]:
+        data = self.coordinator.data or {}
+        alerts: list[dict[str, str]] = []
+
+        def _is_nonzero(path: tuple[str, ...]) -> bool:
+            v = _walk(data, path)
+            return v is not None and str(v).strip() not in ("", "0", "false", "False", "none")
+
+        if _is_nonzero((*_CLIM, "winCloseReminder")):
+            alerts.append({"key": "window_close_reminder", "severity": "warning", "title": "Window Close Reminder", "detail": "One or more windows may be open."})
+        if _is_nonzero((*_MAINT, "serviceWarningStatus")):
+            alerts.append({"key": "service_warning", "severity": "warning", "title": "Service Due", "detail": "Vehicle maintenance service warning is active."})
+        if _is_nonzero((*_SAFE, "srsStatus")):
+            alerts.append({"key": "srs_airbag_warning", "severity": "critical", "title": "SRS Airbag Warning", "detail": "Airbag / restraint system alert."})
+        if _is_nonzero((*_STATE, "overheatState")):
+            alerts.append({"key": "overheat_warning", "severity": "critical", "title": "Thermal / Overheat Alert", "detail": "Battery or system overheat warning active."})
+
+        for corner, field in (
+            ("Front-Left", "tyrePreWarningDriver"),
+            ("Front-Right", "tyrePreWarningPassenger"),
+            ("Rear-Left", "tyrePreWarningDriverRear"),
+            ("Rear-Right", "tyrePreWarningPassengerRear"),
+        ):
+            if _is_nonzero((*_MAINT, field)):
+                alerts.append({"key": f"tire_{corner.lower()}", "severity": "warning", "title": f"Tire Pressure Alert ({corner})", "detail": "Check tire pressure."})
+
+        return alerts
+
+    @property
+    def native_value(self) -> int:
+        return len(self._collect_alerts())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data or {}
+        alerts = self._collect_alerts()
+        state_block = data.get("_state") if isinstance(data.get("_state"), dict) else {}
+        return {
+            "alerts": alerts,
+            "vehicle_alarm": "Armed" if str(_walk(data, (*_SAFE, "vehicleAlarm"))) == "1" else "Disarmed",
+            "immobilizer": str(state_block.get("immobilizationState", "")),
+            "svt_active": str(state_block.get("svtState", "")),
+            "vpd_active": str(state_block.get("vpdActive", "")),
+            "live_detection": str(state_block.get("liveDetectionState", "")),
+            "car_locator": str(state_block.get("carLocatorActive", "")),
+            "remote_services": str(state_block.get("rvsEnable", "")),
+            "notifications_supported": [
+                "Parking Abnormality",
+                "Charge End Remind",
+                "Battery Thermal Warning",
+                "Anti-Theft",
+            ],
+        }

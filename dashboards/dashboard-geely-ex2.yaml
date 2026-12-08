@@ -1,0 +1,71 @@
+title: Geely EX2
+views:
+  - title: Overview
+    path: overview
+    icon: mdi:car-electric
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: custom:geely-card
+          - type: map
+            entities:
+              - entity: device_tracker.geely_location
+            default_zoom: 16
+            aspect_ratio: "16:9"
+
+  - title: Top View
+    path: top-view
+    icon: mdi:car-info
+    cards:
+      - type: custom:geely-card-top
+
+  - title: Notifications & Security
+    path: notifications
+    icon: mdi:bell-badge
+    cards:
+      - type: entities
+        title: System Alerts & Notifications
+        entities:
+          - entity: sensor.geely_system_alerts
+            name: Active System Alerts
+          - entity: binary_sensor.geely_window_close_reminder
+            name: Window Close Reminder
+          - entity: binary_sensor.geely_service_warning
+            name: Service Warning
+          - entity: binary_sensor.geely_srs_airbag_warning
+            name: SRS Airbag Warning
+          - entity: binary_sensor.geely_overheat_warning
+            name: Overheat Warning
+          - entity: binary_sensor.geely_tire_warning_fl
+            name: Tire Pressure Warning FL
+          - entity: binary_sensor.geely_tire_warning_fr
+            name: Tire Pressure Warning FR
+          - entity: binary_sensor.geely_tire_warning_rl
+            name: Tire Pressure Warning RL
+          - entity: binary_sensor.geely_tire_warning_rr
+            name: Tire Pressure Warning RR
+      - type: entities
+        title: Security & Telematics State
+        entities:
+          - entity: binary_sensor.geely_vehicle_alarm
+            name: Vehicle Alarm
+          - entity: binary_sensor.geely_immobilizer
+            name: Immobilizer
+          - entity: binary_sensor.geely_drive_inhibition
+            name: Drive Inhibition
+          - entity: binary_sensor.geely_stolen_vehicle_tracking
+            name: Stolen Vehicle Tracking (SVT)
+          - entity: binary_sensor.geely_vehicle_protection_vpd
+            name: Vehicle Protection (VPD)
+          - entity: binary_sensor.geely_live_detection
+            name: Live Detection
+          - entity: binary_sensor.geely_car_locator
+            name: Car Locator
+          - entity: binary_sensor.geely_remote_services
+            name: Remote Services
+          - entity: binary_sensor.geely_valet_mode
+            name: Valet Mode
+          - entity: sensor.geely_12v_voltage
+            name: 12V Battery Voltage
+          - entity: sensor.geely_car_reported_at
+            name: Car Last Reported

@@ -1,0 +1,121 @@
+{
+  "config": {
+    "step": {
+      "platform": {
+        "title": "Which Geely backend?",
+        "description": "Pick the platform your account is on.\n\nExisting backend: the current Geely Global integration (email + code, per-device certificate).\n\nNew Geely EM platform: the backend behind the new Geely EM app (email + password, Zeekr cloud) - experimental. Complete the app's setup on your phone first.",
+        "data": {
+          "platform": "Platform"
+        }
+      },
+      "user": {
+        "title": "Geely Connect",
+        "description": "Unofficial community integration - not affiliated with Geely. Pick the backend your account uses (default: the existing Geely backend, email + code). Accounts on the new Geely EM app platform (email + password, experimental) pick that option instead - complete the app's setup on your phone first.\n\nPolling mode decides how often the car is contacted. Geely allows one session per account, so every poll briefly signs the phone app out - pick Manual if that bothers you.",
+        "data": {
+          "platform": "Platform",
+          "email": "Email",
+          "country_code": "Country",
+          "pressure_unit": "Tire pressure unit",
+          "poll_mode": "Polling mode"
+        }
+      },
+      "code": {
+        "title": "Enter the code from your inbox",
+        "description": "We sent a 6-digit code to {email}. Paste it here.",
+        "data": {
+          "code": "6-digit code"
+        }
+      },
+      "pick_vehicle": {
+        "title": "Pick a vehicle",
+        "description": "Your Geely account has multiple vehicles. Pick the one to add. Already-configured vehicles are not shown.",
+        "data": {
+          "vin": "Vehicle"
+        }
+      },
+      "zeekr_login": {
+        "title": "Geely EM platform (new app)",
+        "description": "Experimental: the new-platform backend is still being verified on real cars, so treat it as beta.\n\nEnter the email and password you use with the new Geely app. If you have not done so yet, open the new Geely app on your phone first and complete the setup there (the app will walk you through setting a password and linking your vehicle). This integration logs in with email + password only.\n\nStoring the password lets the session renew itself automatically (as the app does). It is your Geely account password: it is redacted from logs and diagnostics, and encrypted at rest if you add a 'geely_password_key' to secrets.yaml (otherwise it is stored in plain text in Home Assistant's storage). Uncheck to re-authenticate manually about every 2 days instead.",
+        "data": {
+          "email": "Email",
+          "password": "Password",
+          "country_code": "Country",
+          "pressure_unit": "Tire pressure unit",
+          "poll_mode": "Polling mode",
+          "store_password": "Store my password so the session renews automatically",
+          "zeekr_region": "New-app server region"
+        }
+      },
+      "zeekr_pick": {
+        "title": "Pick a vehicle",
+        "description": "Pick the vehicle this entry should use. During re-authentication or reconfiguration, confirm the vehicle before switching to a different VIN.",
+        "data": {
+          "vin": "Vehicle"
+        }
+      }
+    },
+    "error": {
+      "send_code_failed": "Failed to send the email code. Try again in a minute.",
+      "captcha_unreachable": "Home Assistant could not reach Geely's captcha server (captcha4.geely.com). Setup runs from the Home Assistant machine, and this host is in mainland China - check that your network or DNS is not blocking it (Pi-hole/AdGuard blocklists, router geo-filters), then try again.",
+      "network_unreachable": "Home Assistant could not reach the Geely EM platform (zeekrlife.com). Check the network and try again.",
+      "invalid_code": "That code wasn't accepted. It may have expired (codes are single-use).",
+      "invalid_credentials": "That email or password wasn't accepted. If your account is new to the new Geely app, open the app on your phone first and complete the setup there (it sets your password and links your vehicle), then try again.",
+      "no_vehicles": "Login succeeded but no vehicles were found on this account. Open the new Geely app on your phone and make sure your vehicle is linked there, then try again.",
+      "unknown": "Something went wrong. Check the logs.",
+      "eu_app_keys_required": "European app keys are missing or invalid. Put your own geely_eu_app_keys.json in the Home Assistant configuration directory, then try again. See docs/LOCAL-EU-KEYS.md."
+    },
+    "abort": {
+      "already_configured": "This Geely vehicle is already set up.",
+      "already_in_progress": "Setup of this Geely vehicle is already in progress. Finish or cancel the other setup first.",
+      "all_configured": "All vehicles on this account are already configured.",
+      "cert_failed": "Failed to provision the per-device mTLS certificate. Check the logs.",
+      "wrong_region": "This Geely account is served by a regional backend this integration has no credentials for. It supports the EU/International, North-American and APAC clouds; other regions need their own app credentials, which are not public. The log line names the region that was detected.",
+      "reauth_successful": "Re-authenticated. Token refreshed.",
+      "reconfigure_successful": "Reconfigured. The entry was updated and reloaded.",
+      "unknown": "Something went wrong. Check the logs.",
+      "reauth_account_mismatch": "Re-authentication used a different Geely account than the one this entry was created with. Sign in with the original account, or remove the entry and add the vehicle again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options",
+        "description": "Change how often Home Assistant polls the car, the tire-pressure unit and which entities are exposed.\n\nEco, Normal and Live poll on a timer, from least to most often. Manual never polls on its own: data refreshes only when you press the Refresh Data button, call homeassistant.update_entity, or send a command to the car. Nothing is contacted in between, so the phone app stays signed in - but values stay as old as your last sync.",
+        "data": {
+          "poll_mode": "Polling mode",
+          "pressure_unit": "Tire pressure unit",
+          "full_exposure": "Expose every raw field (adds ~180 diagnostic entities)",
+          "battery_capacity_kwh": "Usable battery capacity (kWh) - 0 keeps Range At Full Charge on the car's own estimate",
+          "exterior_temp_offset": "Exterior temperature offset (°C) - degrees added to Exterior Temperature, 0 by default",
+          "zeekr_enc_vin": "Vehicle token for the new platform (x-vin) - advanced. Usually derived automatically at setup; set this only to override it, or if your app build is not yet known"
+        }
+      }
+    }
+  },
+  "issues": {
+    "x_vin_missing": {
+      "title": "{name}: the new-platform vehicle token could not be derived",
+      "description": "This entry uses the new Geely EM platform, and no app build this integration knows produced a vehicle token (the x-vin) that the gateway accepted for this car. Until it has one, the new-gateway status read stays off.\n\nOpen **Configure** on the Geely Connect entry and paste the token from your phone into **Vehicle token for the new platform (x-vin)**. The derivation is retried at every start, so a release that adds your app build clears this by itself."
+    }
+  },
+  "services": {
+    "set_scheduled_trip": {
+      "fields": {
+        "entity_id": {
+          "name": "Vehicle entity",
+          "description": "Select an entity of the target Geely. If VIN is supplied too, both must select the same car."
+        }
+      },
+      "name": "Set scheduled trip",
+      "description": "Arm or disarm a scheduled trip on supported original-backend cars, preserving stored cabin and battery settings (EM trip writes are unavailable). Start arms a one-off trip and cannot re-arm a weekly schedule set in the app; Stop switches off a weekly schedule set in the app (only the app can turn it back on). What Start does to an armed weekly schedule has not been measured. Judge it by the app's Scheduled trip screen, never by the response."
+    }
+  },
+  "exceptions": {
+    "invalid_vehicle_entity": {
+      "message": "Select an entity belonging to a Geely vehicle set up in Home Assistant."
+    },
+    "conflicting_vehicle_target": {
+      "message": "The selected entity and VIN refer to different vehicles."
+    }
+  }
+}

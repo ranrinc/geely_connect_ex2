@@ -1,0 +1,4343 @@
+"""The card's behaviour in a real browser, run by the normal test command.
+
+Everything else in this suite is Python. These cases are not: they load
+geely-card.js into Chromium, hand it a fake `hass`, and assert on what the card
+actually renders and registers. That matters because every bug pinned here was
+invisible to a Python test, and three of them were publicly described as
+"pinned by a browser test" while nothing enforced them - one such script had no
+assertion at all, another was never executed because the runner only collects
+`test_*.py`, and a third did not exist.
+
+Skips itself when playwright or its Chromium build is missing, so a contributor
+without them still gets the Python suite. CI installs both, so these run there
+- the whole point being that a fix nobody can enforce is a fix that comes back.
+"""
+import io
+import json
+import os
+
+from conftest import PKG
+from run import skip
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CARD = os.path.join(PKG, "geely-card.js").replace("\\", "/")
+POLYFILL = os.path.join(HERE, "fixtures",
+                        "scoped-custom-element-registry.js").replace("\\", "/")
+CARD_TAGS = ("geely-card", "geely-card-compact", "geely-card-top",
+             "geely-card-mini", "geely-card-strip")
+# The mini card deliberately shows no BAR on any car - it is a range, a status
+# and three buttons, with one head-row line for the readings. Cards with bars:
+BAR_TAGS = ("geely-card", "geely-card-compact", "geely-card-top",
+            "geely-card-strip")
+
+# Builds a fake `hass` inside the page. Tire pressures differ per corner on
+# purpose, so a mirrored pair is visible in the rendered numbers.
+_HASS_FACTORY = """
+window.mkHass = (opts) => {
+  const S = {}, E = {};
+  const P = "car";
+  const put = (id, state, attrs = {}) => { S[id] = { entity_id: id, state, attributes: attrs }; };
+  (opts.entityOrder || [`sensor.${P}_battery`]).forEach((id) => {
+    E[id] = { platform: "geely_connect_ex2", device_id: "d" };
+  });
+  put(`sensor.${P}_12v_battery`, "99", { unit_of_measurement: "%" });
+  put(`sensor.${P}_battery`, "61", { unit_of_measurement: "%" });
+  // Home Assistant hands the card an already-converted state when an owner
+  // sets this entity to miles, so the fake does the same rather than pretending
+  // the card converts anything itself.
+  put(`sensor.${P}_electric_range`, "256",
+      { unit_of_measurement: opts.rangeUnit || "km" });
+  put(`sensor.${P}_tire_front_left`, "220", { unit_of_measurement: "kPa" });
+  put(`sensor.${P}_tire_front_right`, "240", { unit_of_measurement: "kPa" });
+  put(`sensor.${P}_tire_rear_left`, "260", { unit_of_measurement: "kPa" });
+  put(`sensor.${P}_tire_rear_right`, "280", { unit_of_measurement: "kPa" });
+  // The four corners' readings and their unit, for the tire alarms.
+  if (opts.tires) {
+    ["front_left", "front_right", "rear_left", "rear_right"].forEach((corner, i) => {
+      put(`sensor.${P}_tire_${corner}`, opts.tires[i], { unit_of_measurement: opts.tireUnit || "kPa" });
+    });
+  }
+  // Both small cards print this in their head row (#52); omit it with
+  // noInteriorTemp to exercise the half-missing case.
+  if (!opts.noInteriorTemp) {
+    put(`sensor.${P}_interior_temperature`, "21.4", { unit_of_measurement: "°C" });
+  }
+  put(`lock.${P}_doors`, "locked");
+  put(`binary_sensor.${P}_door_driver`, opts.driverDoor || "off");
+  put(`binary_sensor.${P}_door_passenger`, "off");
+  put(`binary_sensor.${P}_door_rear_left`, "off");
+  put(`binary_sensor.${P}_door_rear_right`, "off");
+  put(`binary_sensor.${P}_trunk`, "off");
+  put(`binary_sensor.${P}_hood`, "off");
+  // The climate panel - and therefore every seat control inside it - renders
+  // only when the climate entity exists, which is what the seat tests need.
+  put(`climate.${P}_climate`, opts.climate || "off", { temperature: 22, min_temp: 15.5,
+      max_temp: 28.5, target_temp_step: 0.5, preset_mode: "none" });
+  // The Charging switch exists only on a car with a start/stop control
+  // (#72), which is what the strip's `charging` button keys on (#83).
+  if (opts.charging !== undefined) {
+    put(`switch.${P}_charging`, opts.charging);
+  }
+  // Absent unless asked for, so a `defrost` button can be shown skipped (#87).
+  if (opts.defrost !== undefined) {
+    put(`switch.${P}_defrost`, opts.defrost);
+  }
+  // Absent unless asked for too: only a car with a front trunk has Unlock
+  // Frunk, and the cards' Frunk button keys on it (#135). `frunkId` puts it
+  // under a renamed id, registered to the same car.
+  if (opts.frunk !== undefined) {
+    const id = opts.frunkId || `button.${P}_unlock_frunk`;
+    put(id, opts.frunk);
+    if (opts.frunkId) E[id] = { platform: "geely_connect_ex2", device_id: "d" };
+  }
+  put(`sensor.${P}_speed`, opts.speed === undefined ? "0" : opts.speed,
+      { unit_of_measurement: opts.speedUnit || "km/h" });
+  if (opts.noBattery) { delete S[`sensor.${P}_battery`]; }
+  // The seat controls render only for the positions the car advertises, so a
+  // trim without heated seats gets no row rather than a dead button.
+  if (opts.seats) {
+    const lvls = ["Off", "Low", "Medium", "High"];
+    const seat = opts.seats;
+    if (seat.heatDriver !== null) put(`select.${P}_seat_heat_driver`, seat.heatDriver || "Off", { options: lvls });
+    if (seat.heatPassenger !== null) put(`select.${P}_seat_heat_passenger`, seat.heatPassenger || "Off", { options: lvls });
+    if (seat.ventDriver !== null) put(`select.${P}_seat_vent_driver`, seat.ventDriver || "Off", { options: lvls });
+    if (seat.ventPassenger !== null) put(`select.${P}_seat_vent_passenger`, seat.ventPassenger || "Off", { options: lvls });
+  }
+  // Covers (all windows) render only when the entity
+  // exists, so a trim without one gets no row rather than a dead control.
+  if (opts.covers) {
+    const c = opts.covers;
+    if (c.windows) put(`cover.${P}_all_windows`, c.windows,
+        { device_class: "window",
+          ...(c.windowsPos != null ? { current_position: c.windowsPos } : {}),
+          ...(c.openWindows ? { open_windows: c.openWindows } : {}) });
+  }
+  if (opts.noElectric) { delete S[`sensor.${P}_electric_range`]; }
+  if (opts.at) {
+    S[`device_tracker.${P}_location`] = { entity_id: `device_tracker.${P}_location`,
+      state: "not_home", attributes: { latitude: opts.at[0], longitude: opts.at[1] } };
+  }
+  // Absent unless asked for, so the rest of the suite renders exactly as before.
+  if (opts.service) {
+    if (opts.service.days !== undefined) put(`sensor.${P}_days_to_service`, opts.service.days, { unit_of_measurement: "d" });
+    if (opts.service.km !== undefined) put(`sensor.${P}_distance_to_service`, opts.service.km, { unit_of_measurement: "km" });
+  }
+  put(`sensor.${P}_engine_state`, opts.engine || "Off");
+  if (opts.parkBrake !== undefined) {
+    put(`binary_sensor.${P}_park_brake_engaged`, opts.parkBrake);
+  }
+  const served = [];
+  return { states: S, entities: E, devices: { d: { name: "Geely EX5" } },
+           config: { country: opts.country || "IL" },
+           serviceCalls: served,
+           callService: (d, s, data) => served.push([d, s, data]) };
+};
+// Arm a two-tap action and confirm it, as an owner does who reads "sure?"
+// first: the confirming tap is put past the card's least gap between the two
+// (CONFIRM_GAP_MS) by ageing the arm, not by waiting.
+window.tapTwice = (el, key) => {
+  el._onAction(key);
+  el._armedAt = -1e9;
+  el._onAction(key);
+};
+"""
+
+
+def _source(path):
+    return io.open(path, encoding="utf-8").read()
+
+
+def _load_as_module(page):
+    """Load the card the way Home Assistant actually loads it.
+
+    Every other case here injects it as a classic script, and module semantics
+    are not the same: top-level `this` is undefined rather than window, and
+    `document.currentScript` is null. Home Assistant registers this file as a
+    Lovelace resource of `res_type: module` - so a fault that only appears under
+    module semantics would have shipped invisibly, with the symptom being every
+    card gone from the picker and "Configuration error" on the dashboard.
+    """
+    page.set_content("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                     "</head><body></body></html>")
+    page.add_script_tag(content=_HASS_FACTORY)
+    page.add_script_tag(content=_source(CARD), type="module")
+
+
+def _load(page, with_polyfill):
+    """Put the card into the page, and the polyfill after it if asked - that
+    order being the one that used to break everything.
+
+    The sources are injected rather than linked: a document created with
+    set_content has an about:blank origin, and Chromium refuses to load
+    file:// resources into it.
+    """
+    page.set_content("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                     "</head><body></body></html>")
+    page.add_script_tag(content=_HASS_FACTORY)
+    page.add_script_tag(content=_source(CARD))
+    if with_polyfill:
+        page.add_script_tag(content=_source(POLYFILL))
+
+
+def _evaluate(script, *, with_polyfill=False, wait_for_cards=True, timeout=4000,
+              arg=None):
+    """Load the card, wait until it has registered, then evaluate `script`.
+
+    Any uncaught page error fails the test: a card that throws renders nothing,
+    which is precisely the class of failure these cases exist to catch.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        skip("playwright not installed")
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.launch(headless=True)
+    except Exception as e:                       # no browser build present
+        pw.stop()
+        skip(f"chromium unavailable: {str(e)[:60]}")
+    try:
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        _load(page, with_polyfill)
+        if wait_for_cards:
+            page.wait_for_function(
+                "() => window.mkHass && !!customElements.get('geely-card')",
+                timeout=timeout)
+        else:
+            page.wait_for_function("() => !!window.mkHass", timeout=timeout)
+        value = page.evaluate(script, arg)
+        assert not errors, f"the card threw: {errors}"
+        return value
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def _mount(tag, probe, *, cfg=None, **hass_opts):
+    """Mount one card with a fake hass and evaluate `probe` against it.
+
+    `probe` is a JavaScript expression with `el` in scope.
+    """
+    script = f"""() => {{
+        const el = document.createElement({json.dumps(tag)});
+        document.body.appendChild(el);
+        el.setConfig({json.dumps(cfg or {})});
+        el.hass = window.mkHass({json.dumps(hass_opts)});
+        return ({probe});
+    }}"""
+    return _evaluate(script)
+
+
+# ------------------------------------------------------ #16: the 12V impostor
+
+def test_the_card_binds_to_the_pack_not_the_12v_battery():
+    """sensor.<prefix>_12v_battery also ends in _battery, so whichever the
+    entity registry listed first used to win - and a card bound to the 12V
+    auxiliary looks entirely plausible, because a 12V battery sits at a
+    rock-steady 97-100% while the real pack swings underneath (#16). The
+    registry here lists the impostor FIRST."""
+    got = _mount("geely-card", """{
+            prefix: el._prefix,
+            header: el.shadowRoot.querySelector(".head .micro").textContent.trim(),
+        }""", entityOrder=["sensor.car_12v_battery", "sensor.car_battery"])
+    assert got["prefix"] == "car", got
+    assert got["header"] == "61%", got
+
+
+# --------------------------------------------- #8: the scoped-registry wipe
+
+def test_all_five_cards_register_on_load():
+    got = _evaluate("() => %s.filter((n) => !customElements.get(n))"
+                    % json.dumps(list(CARD_TAGS)))
+    assert got == [], f"never registered: {got}"
+
+
+def test_a_registry_polyfill_really_does_hide_earlier_registrations():
+    """The premise behind the watchdog. If this ever stops being true, the
+    recovery test below is measuring nothing, so assert the disease as well as
+    the cure: several popular cards ship
+    @webcomponents/scoped-custom-element-registry, and loading it makes
+    customElements.get() forget everything registered before it (#8).
+
+    The polyfill is injected and the registry read inside a single expression,
+    because the watchdog is on a 50 ms timer and a timer cannot run in the
+    middle of a synchronous task. Loading the polyfill as its own script tag and
+    then evaluating separately was a race with the cure - it passed alone and
+    failed once under the load of the full suite, which is the worst way for a
+    test to behave.
+    """
+    got = _evaluate(
+        """(polyfillSource) => {
+             const s = document.createElement("script");
+             s.textContent = polyfillSource;
+             document.head.appendChild(s);   // inline scripts run synchronously
+             return !!customElements.get("geely-card");
+           }""",
+        arg=_source(POLYFILL))
+    assert got is False, (
+        "the polyfill no longer wipes earlier registrations - re-check why the "
+        "watchdog exists before deleting it"
+    )
+
+
+def test_the_watchdog_puts_every_card_back_after_the_wipe():
+    """It has to beat the card picker's two-second lookup budget, or the tiles
+    stay spinners for ever while window.customCards still lists them."""
+    got = _evaluate(
+        "() => new Promise((r) => setTimeout(() => r(%s.filter("
+        "(n) => !customElements.get(n))), 200))" % json.dumps(list(CARD_TAGS)),
+        with_polyfill=True, wait_for_cards=False, timeout=2000)
+    assert got == [], f"still missing 200ms after the wipe: {got}"
+
+
+# ------------------------------------------------ #14: boot versus trunk
+
+def test_the_boot_is_called_a_boot_where_it_is_called_a_boot():
+    """Asked for by an Australian owner, and the label is ours to choose (#14).
+    Deliberately not the right-hand-drive list: India drives on the left and
+    says boot, the Philippines drives on the right and says trunk."""
+    label = '''el.shadowRoot.querySelector('[data-act="trunk"] span').textContent'''
+    for country, want in (("AU", "Boot"), ("GB", "Boot"), ("IN", "Boot"),
+                          ("NZ", "Boot"), ("ZA", "Boot"),
+                          ("US", "Trunk"), ("IL", "Trunk"), ("PH", "Trunk"),
+                          ("DE", "Trunk"), ("CA", "Trunk")):
+        for tag in ("geely-card", "geely-card-compact", "geely-card-strip"):
+            got = _mount(tag, label, country=country)
+            assert got == want, (country, tag, got)
+
+
+def test_the_boot_wording_can_be_overridden_per_card():
+    label = '''el.shadowRoot.querySelector('[data-act="trunk"] span').textContent'''
+    for cfg, country, want in (({"boot": True}, "US", "Boot"),
+                               ({"boot": False}, "AU", "Trunk")):
+        got = _mount("geely-card", label, cfg=cfg, country=country)
+        assert got == want, (cfg, country, got)
+
+
+def test_the_top_views_own_caption_follows_the_same_wording():
+    caption = """[...el.shadowRoot.querySelectorAll('.cartop text')]
+                   .map((t) => t.textContent)
+                   .filter((s) => /BOOT|TRUNK/.test(s))"""
+    assert _mount("geely-card-top", caption, country="AU") == ["BOOT"]
+    assert _mount("geely-card-top", caption, country="US") == ["TRUNK"]
+
+
+# ------------------------------------- #18: which side the driver sits on
+
+def test_the_top_view_draws_the_drivers_door_on_the_drivers_side():
+    """The car reports doors by role - driver, passenger - and the drawing has
+    sides, so a right-hand-drive car had its open driver's door painted on the
+    left (#18). The reporter opened his two left-hand doors and the card lit
+    the front right."""
+    lit = """[...el.shadowRoot.querySelectorAll('.cartop .ind.on')]
+               .map((c) => Number(c.getAttribute('cx')) < 200 ? 'left' : 'right')"""
+    for country, cfg, side in (("IL", {}, "left"), ("AU", {}, "right"),
+                               ("AU", {"rhd": False}, "left"),
+                               ("IL", {"rhd": True}, "right")):
+        got = _mount("geely-card-top", lit, cfg=cfg, country=country,
+                     driverDoor="on")
+        assert got == [side], (country, cfg, got)
+
+
+def test_the_top_view_keeps_the_tires_on_their_own_sides():
+    """The tire fields are worded driver and passenger like the front doors',
+    so this view mirrored them with the doors on a right-hand-drive car. They
+    name sides: an Australian EX5's own screen had its soft tire front right,
+    where tire_front_right and the full card had it, and this view drew it
+    front left (#122). front_left reads 220 kPa here and front_right 240,
+    with rear_left 260 and rear_right 280."""
+    probe = """(() => {
+        const at = (x) => [...el.shadowRoot.querySelectorAll('.cartop text.tv-val')]
+          .filter((t) => Number(t.getAttribute('x')) === x)
+          .map((t) => t.textContent);
+        return { left: at(42), right: at(358) };
+    })()"""
+    for country, cfg in (("IL", {}), ("AU", {}), ("AU", {"rhd": False}),
+                         ("IL", {"rhd": True})):
+        got = _mount("geely-card-top", probe, cfg=cfg, country=country)
+        assert got["left"][0] == "220" and got["right"][0] == "240", (country, cfg, got)
+        assert got["left"][1] == "260" and got["right"][1] == "280", (country, cfg, got)
+
+
+# The sensor reports 2.50 bar; rounding it in the card used to print 3.
+_TIRE_PRECISION_SCRIPT = r"""(cases) => cases.map((c) => {
+    const el = document.createElement(c.tag);
+    document.body.appendChild(el);
+    el.setConfig({});
+    const hass = window.mkHass({});
+    const corners = ["front_left", "front_right", "rear_left", "rear_right"];
+    corners.forEach((corner, i) => {
+      const id = `sensor.car_tire_${corner}`;
+      if (c.missing) { delete hass.states[id]; return; }
+      hass.states[id] = { entity_id: id, state: c.states[i],
+                         attributes: {unit_of_measurement: c.unit} };
+    });
+    if (c.formatted) hass.formatEntityState = (st) => {
+      const i = corners.findIndex((corner) => st.entity_id.endsWith(corner));
+      if (i < 0) return st.state;
+      return c.bare ? c.formatted[i] : c.formatted[i] + (c.sep || "\u00a0") + c.unit;
+    };
+    if (c.throws) hass.formatEntityState = () => { throw new Error("not ready"); };
+    el.hass = hass;
+    const root = el.shadowRoot;
+    const top = c.tag === "geely-card-top";
+    return {
+      values: [...root.querySelectorAll(top ? ".tv-val" : ".tires b")]
+        .map((e) => top ? e.textContent : e.firstChild.textContent),
+      units: [...root.querySelectorAll(top ? ".tv-val + .tv-lab" : ".tires i")]
+        .map((e) => e.textContent),
+      injected: root.querySelectorAll("script, img").length
+    };
+})"""
+
+
+def test_tires_keep_home_assistants_precision_and_localized_spacing():
+    cases = []
+    for tag in ("geely-card", "geely-card-top"):
+        for formatted in (["2.50", "2.35", "2.40", "2.65"],
+                          ["2,50", "2,35", "2,40", "2,65"],
+                          ["2.500", "2.350", "2.400", "2.650"]):
+            cases.append(dict(tag=tag, unit="bar", states=["2.5", "2.35", "2.4", "2.65"],
+                              formatted=formatted))
+    for case, got in zip(cases, _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases)):
+        assert got["values"] == case["formatted"], (case, got)
+        expected_units = (["BAR FL", "BAR FR", "BAR RL", "BAR RR"]
+                          if case["tag"].endswith("top") else ["bar"] * 4)
+        assert got["units"] == expected_units, got
+
+
+def test_tires_without_a_formatter_keep_the_sensor_unit_precision():
+    cases = [dict(tag=tag, unit=unit, states=[value] * 4, throws=throws)
+             for tag in ("geely-card", "geely-card-top")
+             for unit, value in (("bar", "2.5"), ("psi", "36.3"), ("kPa", "250"))
+             for throws in (False, True)]
+    expected = {"bar": "2.50", "psi": "36.3", "kPa": "250"}
+    for case, got in zip(cases, _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases)):
+        assert got["values"] == [expected[case["unit"]]] * 4, (case, got)
+
+
+def _tire_units(case):
+    if case["tag"].endswith("top"):
+        return [f"{case['unit'].upper()} {corner}" for corner in ("FL", "FR", "RL", "RR")]
+    return [case["unit"]] * 4
+
+
+def test_a_plain_space_before_the_unit_still_leaves_home_assistants_number():
+    cases = [dict(tag=tag, unit="bar", states=["2.5", "2.35", "2.4", "2.65"],
+                  formatted=["2,50", "2,35", "2,40", "2,65"], sep=" ")
+             for tag in ("geely-card", "geely-card-top")]
+    for case, got in zip(cases, _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases)):
+        assert got["values"] == case["formatted"], (case, got)
+        assert got["units"] == _tire_units(case), got
+
+
+def test_a_formatted_number_without_its_unit_falls_back_to_the_sensor_rounding():
+    """The card trusts formatted text only when it ends in the sensor's unit;
+    anything else, such as the bare number, gets the sensor's own rounding."""
+    cases = [dict(tag=tag, unit=unit, states=[value] * 4, formatted=[value] * 4, bare=True)
+             for tag in ("geely-card", "geely-card-top")
+             for unit, value in (("bar", "2.5"), ("psi", "36.27"), ("kPa", "250.4"))]
+    expected = {"bar": "2.50", "psi": "36.3", "kPa": "250"}
+    for case, got in zip(cases, _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases)):
+        assert got["values"] == [expected[case["unit"]]] * 4, (case, got)
+        assert got["units"] == _tire_units(case), got
+
+
+def test_a_tire_unit_that_is_not_a_string_still_renders_both_cards():
+    """customize passes `unit_of_measurement: 5` through as a number, and so
+    does a state set from the developer tools."""
+    cases = [dict(tag=tag, unit=5, states=["2.5"] * 4, formatted=formatted)
+             for tag in ("geely-card", "geely-card-top")
+             for formatted in (None, ["2.50"] * 4)]
+    for case, got in zip(cases, _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases)):
+        assert got["values"] == (case["formatted"] or ["2.5"] * 4), (case, got)
+        assert got["units"] == _tire_units(dict(case, unit="5")), (case, got)
+
+
+def test_missing_and_non_numeric_tire_readings_do_not_become_zero():
+    cases = [dict(tag=tag, unit="bar", states=[state] * 4, missing=state is None)
+             for tag in ("geely-card", "geely-card-top")
+             for state in (None, "unknown", "unavailable", "", "NaN")]
+    for got in _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases):
+        assert got["values"] == ["—"] * 4, got
+
+
+def test_formatted_tire_text_is_escaped_in_html_and_svg():
+    malicious = "<script>throw new Error('injected')</script>"
+    cases = [dict(tag=tag, unit="bar", states=["2.5"] * 4,
+                  formatted=[malicious] * 4)
+             for tag in ("geely-card", "geely-card-top")]
+    for got in _evaluate(_TIRE_PRECISION_SCRIPT, arg=cases):
+        assert got["values"] == [malicious] * 4, got
+        assert got["injected"] == 0, got
+
+
+# --------------------------------- every card renders what it watches
+
+def test_no_card_renders_an_entity_it_does_not_watch():
+    """The render is skipped when the watched signature is unchanged, so an
+    entity that is drawn but unwatched freezes on screen. Both small cards
+    showed a door count and a charging label that could not update."""
+    src = open(os.path.join(PKG, "geely-card.js"), encoding="utf-8").read()
+    from_carstate = {"sensor.charger_connection", "sensor.battery",
+                     "sensor.electric_range", "lock.doors", "climate.climate",
+                     "binary_sensor.door_driver", "binary_sensor.door_passenger",
+                     "binary_sensor.door_rear_left",
+                     "binary_sensor.door_rear_right",
+                     "binary_sensor.trunk", "binary_sensor.hood"}
+    for cls in ("GeelyCard", "GeelyCardTop", "GeelyCardCompact",
+                "GeelyCardMini", "GeelyCardStrip"):
+        start = src.index(f"class {cls} extends")
+        rest = src[start + 1:]
+        end = start + 1 + rest.index("\n  class ") if "\n  class " in rest else len(src)
+        watched = src[start:end]
+        missing = sorted(e for e in from_carstate if f'"{e}"' not in watched)
+        assert not missing, f"{cls} renders _carState() but does not watch {missing}"
+
+
+# --------------------------------------- the car is moving: nothing to press
+
+def _driving_probe():
+    """One expression, evaluated against a mounted card."""
+    return """{
+        banner: !!el.shadowRoot.querySelector(".driving"),
+        text: (el.shadowRoot.querySelector(".driving span") ||
+               el.shadowRoot.querySelector(".status") || {}).textContent || "",
+        live: [...el.shadowRoot.querySelectorAll("[data-act]")]
+                .filter((b) => !b.hasAttribute("disabled"))
+                .map((b) => b.dataset.act),
+        timers: [...el.shadowRoot.querySelectorAll("input[data-time]")]
+                .filter((i) => !i.hasAttribute("disabled")).length,
+    }"""
+
+
+def test_every_card_says_the_car_is_driving_and_offers_nothing_to_press():
+    """Asked for directly: while the car is moving each card should say so and
+    refuse to offer actions. The two one-row cards carry the words on their
+    status line instead of a banner - a banner would double their height - so
+    the assertion is on the wording, not on the element."""
+    for tag in CARD_TAGS:
+        got = _mount(tag, _driving_probe(), speed="63", engine="Running")
+        assert "Driving" in got["text"], (tag, got)
+        # Refresh locks, opens and starts nothing, and live data is the one
+        # thing worth having mid-drive - everything else has to be disabled.
+        assert got["live"] in ([], ["refresh"]), (tag, got["live"])
+        assert got["timers"] == 0, (tag, got["timers"])
+
+
+def test_a_parked_car_still_has_all_of_its_buttons():
+    """The other half of the same promise. A lock that cannot be lifted is the
+    worse bug of the two."""
+    for tag in CARD_TAGS:
+        got = _mount(tag, _driving_probe(), speed="0", engine="Off")
+        assert got["banner"] is False, tag
+        assert "Driving" not in got["text"], (tag, got["text"])
+        assert got["live"], f"{tag} has no usable buttons while parked"
+
+
+def test_a_car_stopped_at_a_light_is_still_driving():
+    """Speed reads 0 at every red light. Keying the lock on speed alone would
+    hand the buttons back at each stop and take them away again on pulling
+    away - the ignition state is what stays put, which is the same reason the
+    poller reads both (#21)."""
+    for tag in ("geely-card", "geely-card-mini"):
+        got = _mount(tag, _driving_probe(), speed="0", engine="Running")
+        assert "Driving" in got["text"], (tag, got)
+        assert got["live"] in ([], ["refresh"]), (tag, got["live"])
+
+
+def test_remote_climate_on_the_park_brake_is_not_driving():
+    """An E2 reports its engine running for as long as remote climate runs,
+    and the card locked every control - the climate-off button included -
+    the moment its AC came on (#72). No speed, the park brake engaged and
+    remote climate running is a parked car; take away any one of the three
+    and the lock stays."""
+    for tag in CARD_TAGS:
+        got = _mount(tag, _driving_probe(), speed="0", engine="Running",
+                     parkBrake="on", climate="heat_cool")
+        assert got["banner"] is False and "Driving" not in got["text"], (tag, got)
+        assert got["live"] not in ([], ["refresh"]), (tag, got["live"])
+    for opts in ({"parkBrake": "off", "climate": "heat_cool"},
+                 {"parkBrake": "on", "climate": "off"},
+                 {"parkBrake": "on", "climate": "unavailable"},
+                 {"climate": "heat_cool"},
+                 {"parkBrake": "unknown", "climate": "heat_cool"}):
+        got = _mount("geely-card", _driving_probe(), speed="0", engine="Running", **opts)
+        assert "Driving" in got["text"], (opts, got)
+        assert got["live"] in ([], ["refresh"]), (opts, got["live"])
+    got = _mount("geely-card", _driving_probe(), speed="38", engine="Running",
+                 parkBrake="on", climate="heat_cool")
+    assert "Driving" in got["text"], got
+
+
+def test_the_driving_lock_lifts_when_remote_climate_starts_on_the_park_brake():
+    """Every card has to redraw when the climate comes on or the park brake
+    moves, not only when the engine flag does - otherwise the banner would
+    stay until something else changed."""
+    script = """() => {
+        const out = [];
+        for (const tag of ["geely-card", "geely-card-strip"]) {
+            const el = document.createElement(tag);
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({ speed: "0", engine: "Running", parkBrake: "off",
+                                      climate: "heat_cool" });
+            const a = !!el.shadowRoot.querySelector(".driving") ||
+                el.shadowRoot.textContent.includes("Driving");
+            el.hass = window.mkHass({ speed: "0", engine: "Running", parkBrake: "on",
+                                      climate: "heat_cool" });
+            const b = !!el.shadowRoot.querySelector(".driving") ||
+                el.shadowRoot.textContent.includes("Driving");
+            el.hass = window.mkHass({ speed: "0", engine: "Running", parkBrake: "on" });
+            const c = !!el.shadowRoot.querySelector(".driving") ||
+                el.shadowRoot.textContent.includes("Driving");
+            out.push([tag, a, b, c]);
+            el.remove();
+        }
+        return out;
+    }"""
+    assert _evaluate(script) == [["geely-card", True, False, True],
+                                 ["geely-card-strip", True, False, True]]
+
+
+def test_a_trim_that_never_reports_an_engine_state_falls_back_to_speed():
+    """`engine_state` is absent on some trims, where the test has to reduce to
+    the old speed check rather than concluding "parked" for ever."""
+    got = _mount("geely-card", _driving_probe(), speed="41", engine="unknown")
+    assert "Driving" in got["text"], got
+
+
+def test_no_command_is_sent_while_driving_even_if_a_button_is_reached():
+    """A disabled attribute is a styling promise, not a lock: keyboard
+    activation and anything that dispatches a click another way would still
+    fire a command the car is about to refuse."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({ speed: "63", engine: "Running" });
+        el.hass = hass;
+        // Straight at the handler, past the disabled attribute entirely.
+        el._onAction("unlock"); el._onAction("unlock");
+        el._onAction("climate"); el._onAction("trunk");
+        const blocked = hass.serviceCalls.length;
+        el.hass = window.mkHass({ speed: "0", engine: "Off" });
+        el._onAction("lock");
+        return { blocked, afterParking: el._hass.serviceCalls.length };
+    }"""
+    got = _evaluate(script)
+    assert got["blocked"] == 0, f"{got['blocked']} commands escaped while driving"
+    assert got["afterParking"] == 1, "the lock did not lift once parked"
+
+
+def test_refresh_still_works_while_driving():
+    """Deliberately exempt: it locks, opens and starts nothing, and a moving
+    car is when fresh data is worth most."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({ speed: "63", engine: "Running" });
+        el.hass = hass;
+        el._onAction("refresh");
+        return hass.serviceCalls.map((c) => c[0] + "." + c[1]);
+    }"""
+    assert _evaluate(script) == ["button.press"]
+
+
+def test_the_banner_appears_without_any_other_state_changing():
+    """The render is skipped when the watched signature is unchanged, so if the
+    driving entities are not in it the banner never appears - or worse, appears
+    and then stays after the car parks. Nothing else moves between these two
+    assignments."""
+    script = """() => {
+        const out = [];
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({ speed: "0", engine: "Off" });
+        out.push(!!el.shadowRoot.querySelector(".driving"));
+        el.hass = window.mkHass({ speed: "0", engine: "Running" });
+        out.push(!!el.shadowRoot.querySelector(".driving"));
+        el.hass = window.mkHass({ speed: "0", engine: "Off" });
+        out.push(!!el.shadowRoot.querySelector(".driving"));
+        return out;
+    }"""
+    assert _evaluate(script) == [False, True, False]
+
+
+def test_a_renamed_trip_average_is_not_mistaken_for_the_live_speed():
+    """`avg_speed` and `engine_speed` both end in `_speed`. The suffix map is
+    only consulted once a strict id is missing - i.e. after a rename - and a
+    trip average above zero would then pin every card to "Driving" for good.
+    Longest-suffix-first is what prevents it, the same rule that stops the 12V
+    battery masquerading as the pack."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({ speed: "0", engine: "Off" });
+        // The owner renamed the live speed sensor away; the trip average, which
+        // still reads 47 km/h from this morning's drive, is all that is left.
+        delete hass.states["sensor.car_speed"];
+        hass.states["sensor.car_average_speed"] =
+          { entity_id: "sensor.car_average_speed", state: "47", attributes: {} };
+        hass.entities["sensor.car_average_speed"] =
+          { platform: "geely_connect_ex2", device_id: "d" };
+        el.hass = hass;
+        return {
+            resolved: el._eid("sensor", "speed"),
+            driving: el._isDriving(),
+            banner: !!el.shadowRoot.querySelector(".driving"),
+        };
+    }"""
+    got = _evaluate(script)
+    assert got["resolved"] != "sensor.car_average_speed", got
+    assert got["driving"] is False, got
+    assert got["banner"] is False, got
+
+
+def test_a_renamed_park_brake_still_lifts_the_driving_lock():
+    """The driving lock reads the park brake, and a renamed entity is found only
+    through the suffix list, which did not name it: a car on its brake with
+    remote climate running read as driving once the engine ran, and every
+    control locked (#72)."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({ speed: "0", engine: "Running",
+                                     climate: "heat_cool" });
+        const eid = "binary_sensor.my_ex5_park_brake_engaged";
+        hass.states[eid] = { entity_id: eid, state: "on", attributes: {} };
+        hass.entities[eid] = { platform: "geely_connect_ex2", device_id: "d" };
+        el.hass = hass;
+        return {
+            resolved: el._eid("binary_sensor", "park_brake_engaged"),
+            driving: el._isDriving(),
+        };
+    }"""
+    got = _evaluate(script)
+    assert got == {"resolved": "binary_sensor.my_ex5_park_brake_engaged",
+                   "driving": False}, got
+
+
+
+# ------------------------------------- no reading is not good news, nor "on"
+
+def test_only_an_unlocked_car_reads_unlocked():
+    """Every lock state but locked read as Unlocked, in the warning colour on
+    the compact card: an outage (unavailable), no reading (unknown), and the
+    forty seconds of locking after a Lock tap. The rest is now shown the way
+    Home Assistant words it."""
+    got = _evaluate(r"""() => {
+        const out = {};
+        for (const state of ["locked", "unlocked", "unavailable", "locking"]) {
+            for (const tag of ["geely-card-compact", "geely-card-strip",
+                               "geely-card-mini"]) {
+                const el = document.createElement(tag);
+                document.body.appendChild(el);
+                el.setConfig({});
+                const hass = window.mkHass({});
+                hass.states["lock.car_doors"].state = state;
+                el.hass = hass;
+                const root = el.shadowRoot;
+                out[`${tag}:${state}`] = {
+                    text: root.textContent.replace(/\s+/g, " "),
+                    amber: [...root.querySelectorAll(".chip.warn")]
+                        .map((c) => c.textContent.trim()),
+                };
+                el.remove();
+            }
+        }
+        return out;
+    }""")
+    for tag in ("geely-card-compact", "geely-card-strip", "geely-card-mini"):
+        assert "Unlocked" in got[f"{tag}:unlocked"]["text"], (tag, got)
+        for state in ("locked", "unavailable", "locking"):
+            assert "Unlocked" not in got[f"{tag}:{state}"]["text"], (tag, state, got)
+        assert "unavailable" in got[f"{tag}:unavailable"]["text"], (tag, got)
+    assert got["geely-card-compact:unlocked"]["amber"] == ["Unlocked"], got
+    for state in ("locked", "unavailable", "locking"):
+        assert got[f"geely-card-compact:{state}"]["amber"] == [], (state, got)
+
+
+def test_an_unavailable_climate_is_neither_on_nor_lit():
+    """In an outage the compact card said Climate on and the full card lit its
+    Climate button, and a tap asked to turn off a climate nobody could read."""
+    got = _evaluate(r"""() => {
+        const out = {};
+        for (const tag of ["geely-card-compact", "geely-card"]) {
+            const el = document.createElement(tag);
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({ climate: "unavailable" });
+            const btn = el.shadowRoot.querySelector('button[data-act="climate"]');
+            out[tag] = { text: el.shadowRoot.textContent,
+                         lit: !!btn && btn.classList.contains("on") };
+            el.remove();
+        }
+        return out;
+    }""")
+    assert "Climate on" not in got["geely-card-compact"]["text"], got
+    assert got["geely-card"]["lit"] is False, got
+
+
+def test_the_top_view_tells_no_reading_from_closed_or_open():
+    """In an outage every door, the hood and the trunk read dash rather than Closed."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        for (const id of Object.keys(hass.states)) {
+            if (/^binary_sensor\.car_(door_|hood|trunk)/.test(id)) {
+                hass.states[id].state = "unavailable";
+            }
+        }
+        el.hass = hass;
+        return {
+            blinking: el.shadowRoot.querySelectorAll(".tv-stat.open").length,
+            words: [...el.shadowRoot.querySelectorAll("text")]
+                .map((t) => t.textContent.trim()),
+        };
+    }""")
+    assert got["blinking"] == 0, got
+    assert "Closed" not in got["words"], got
+
+
+def test_an_unreadable_connection_is_not_shown_as_online():
+    got = _evaluate(r"""() => {
+        const out = {};
+        for (const state of ["on", "off", "unavailable"]) {
+            const el = document.createElement("geely-card-compact");
+            document.body.appendChild(el);
+            el.setConfig({});
+            const hass = window.mkHass({});
+            hass.states["binary_sensor.car_connected"] =
+                { entity_id: "binary_sensor.car_connected", state, attributes: {} };
+            el.hass = hass;
+            out[state] = !!el.shadowRoot.querySelector(".dot.off");
+            el.remove();
+        }
+        return out;
+    }""")
+    assert got == {"on": False, "off": True, "unavailable": True}, got
+
+
+def test_an_open_pop_up_follows_what_its_full_card_draws():
+    """The pop-up's full card was fed only when the compact card re-rendered,
+    and the compact card does not watch the seats: with the pop-up open a seat
+    stayed Off on screen after Low was sent, so the next tap sent Low again
+    and Medium and High were out of reach."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({ seats: { heatDriver: "Off" } });
+        el.shadowRoot.querySelector(".carwrap.expandable").click();
+        const inner = document.querySelector("dialog.geely-expand geely-card");
+        el.hass = window.mkHass({ seats: { heatDriver: "Low" } });
+        const btn = inner.shadowRoot.querySelector('[data-act="seat_heat_driver"]');
+        return {
+            open: document.querySelector("dialog.geely-expand").open,
+            seat: inner._hass.states["select.car_seat_heat_driver"].state,
+            drawn: btn ? btn.textContent.replace(/\s+/g, " ").trim() : "",
+        };
+    }""")
+    assert got["open"] is True and got["seat"] == "Low", got
+    assert "Low" in got["drawn"], got
+
+
+# ------------------------------- a car with a tank is a different car to read
+
+def _energy_probe():
+    return """{
+        headline: (el.shadowRoot.querySelector(".num.n") ||
+                   el.shadowRoot.querySelector(".num.rng") || {}).textContent || "",
+        labels: [...el.shadowRoot.querySelectorAll(".micro, .pct, .status")]
+                  .map((n) => n.textContent.trim()),
+        bars: el.shadowRoot.querySelectorAll(".bar").length,
+        fuelBars: el.shadowRoot.querySelectorAll(".bar.fuel").length,
+    }"""
+
+
+def test_a_battery_only_car_shows_one_bar_and_calls_it_range():
+    for tag in BAR_TAGS:
+        got = _mount(tag, _energy_probe())
+        assert got["fuelBars"] == 0, (tag, got)
+        assert got["bars"] == 1, (tag, got)
+        assert "256" in got["headline"], (tag, got["headline"])
+        assert not any("fuel" in l.lower() for l in got["labels"]), (tag, got["labels"])
+
+
+
+def _second_car_with_a_tank():
+    """A hybrid on the same Home Assistant, registered as its own device. Its
+    registry entries are listed first, as they would be for the car that was
+    added first."""
+    return """
+        const other = {
+          "sensor.other_battery": "58", "sensor.other_fuel_level": "40",
+          "sensor.other_fuel_level_pct": "80", "sensor.other_fuel_range": "610",
+          "sensor.other_combined_range": "905", "sensor.other_electric_range": "295",
+        };
+        const states = {}, ents = {};
+        for (const id in other) {
+          states[id] = { entity_id: id, state: other[id], attributes: { unit_of_measurement: "km" } };
+          ents[id] = { platform: "geely_connect_ex2", device_id: "d2" };
+        }
+        hass.states = { ...states, ...hass.states };
+        hass.entities = { ...ents, ...hass.entities };
+        hass.devices.d2 = { name: "Geely EX5 EM-i" };
+    """
+
+
+def test_a_second_cars_tank_does_not_leak_into_a_battery_only_card():
+    """Two cars, a hybrid added first and a battery-only E2 with `prefix:` set.
+    The E2 has no fuel or combined-range sensors, so their strict ids miss, and
+    the suffix map used to be built over every Geely entity in the registry -
+    which handed the E2's card the hybrid's fuel level, fuel range and combined
+    range (#102). The card then drew a fuel bar and led with a "combined range"
+    for a car without a tank. The map is scoped to the prefix's own device."""
+    for tag in BAR_TAGS:
+        script = f"""() => {{
+            const el = document.createElement({json.dumps(tag)});
+            document.body.appendChild(el);
+            el.setConfig({{ prefix: "car" }});
+            const hass = window.mkHass({{}});
+            {_second_car_with_a_tank()}
+            el.hass = hass;
+            const probe = {_energy_probe()};
+            probe.combined = el._eid("sensor", "combined_range");
+            probe.fuelLevel = el._eid("sensor", "fuel_level");
+            return probe;
+        }}"""
+        got = _evaluate(script)
+        assert got["combined"] == "sensor.car_combined_range", (tag, got)
+        assert got["fuelLevel"] == "sensor.car_fuel_level", (tag, got)
+        assert got["fuelBars"] == 0, (tag, got)
+        assert got["bars"] == 1, (tag, got)
+        assert "256" in got["headline"], (tag, got["headline"])
+        assert not any("fuel" in l.lower() for l in got["labels"]), (tag, got["labels"])
+
+
+ALL_TAGS = ("geely-card", "geely-card-compact", "geely-card-top",
+            "geely-card-mini", "geely-card-strip")
+
+
+def _two_more_cars():
+    """Two further cars on the same Home Assistant, each its own device, each
+    with a lock: slugs fleet_a and fleet_b, which both begin with `fleet`."""
+    return """
+        for (const [slug, dev, pct] of [["fleet_a", "d2", "58"], ["fleet_b", "d3", "47"]]) {
+          for (const [dom, suffix, state] of [["sensor", "battery", pct],
+                                              ["lock", "doors", "locked"],
+                                              ["climate", "climate", "off"]]) {
+            const id = `${dom}.${slug}_${suffix}`;
+            hass.states[id] = { entity_id: id, state, attributes: {} };
+            hass.entities[id] = { platform: "geely_connect_ex2", device_id: dev };
+          }
+          hass.devices[dev] = { name: slug };
+        }
+    """
+
+
+def _lost_probe(tag, prefix):
+    return f"""() => {{
+        const el = document.createElement({json.dumps(tag)});
+        document.body.appendChild(el);
+        el.setConfig({{ prefix: {json.dumps(prefix)}, name: "My car" }});
+        const hass = window.mkHass({{}});
+        {_two_more_cars()}
+        el.hass = hass;
+        el._send(() => hass.callService("lock", "unlock",
+                                        {{ entity_id: el._eid("lock", "doors") }}));
+        return {{ lock: el._eid("lock", "doors"),
+                  battery: el._eid("sensor", "battery"),
+                  buttons: el.shadowRoot.querySelectorAll("[data-act]").length,
+                  text: el.shadowRoot.textContent,
+                  sent: hass.serviceCalls.length }};
+    }}"""
+
+
+def test_a_prefix_that_names_no_car_binds_to_none_where_there_are_several():
+    """With no registered entity under the prefix, the suffix map was built
+    over every Geely entity in the registry. In a home with more than one car
+    that handed the card another car's battery to show and another car's lock
+    to unlock (#117): a prefix gone stale after a rename, or one mistyped.
+    The card now says no vehicle was found, draws no control and sends
+    nothing - on all five cards."""
+    for tag in ALL_TAGS:
+        got = _evaluate(_lost_probe(tag, "gone"))
+        assert got["lock"] == "lock.gone_doors", (tag, got)
+        assert got["battery"] == "sensor.gone_battery", (tag, got)
+        assert got["buttons"] == 0 and got["sent"] == 0, (tag, got)
+        assert "prefix" in got["text"], (tag, got["text"][:80])
+
+
+def test_a_shortened_prefix_two_cars_share_binds_to_neither():
+    """`fleet` begins both fleet_a's ids and fleet_b's. The first match in
+    registry order used to decide which car the card showed and commanded."""
+    got = _evaluate(_lost_probe("geely-card", "fleet"))
+    assert got["lock"] == "lock.fleet_doors", got
+    assert got["buttons"] == 0 and got["sent"] == 0, got
+
+
+def test_the_right_prefix_among_several_cars_binds_to_its_own():
+    got = _evaluate(_lost_probe("geely-card", "fleet_b"))
+    assert got["lock"] == "lock.fleet_b_doors", got
+    assert got["battery"] == "sensor.fleet_b_battery", got
+    assert got["buttons"] > 0 and got["sent"] == 1, got
+
+
+def test_the_pop_up_shows_the_car_its_card_shows():
+    """A card with no `prefix:` binds to the registry's first battery, and its
+    pop-up - a full card of its own - used to do the same for itself. After
+    the registry's order changed, a card showing one car opened a pop-up
+    that showed, and commanded, another. The pop-up takes its card's car."""
+    script = f"""() => {{
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        el.setConfig({{}});
+        const hass = window.mkHass({{}});
+        el.hass = hass;
+        const shown = el._prefix;
+        // Another car is added, and the registry now lists it first.
+        const later = window.mkHass({{}});
+        {_two_more_cars().replace("hass.", "later.")}
+        const first = {{}};
+        for (const id in later.entities) {{
+          if (id.includes("fleet_a")) first[id] = later.entities[id];
+        }}
+        later.entities = {{ ...first, ...later.entities }};
+        el.hass = later;
+        el.shadowRoot.querySelector(".carwrap.expandable").click();
+        const inner = document.querySelector("dialog.geely-expand geely-card");
+        return {{ shown, after: el._prefix, popup: inner._prefix,
+                  lock: inner._eid("lock", "doors") }};
+    }}"""
+    got = _evaluate(script)
+    assert got["shown"] == "car" and got["after"] == "car", got
+    assert got["popup"] == "car", got
+    assert got["lock"] == "lock.car_doors", got
+
+
+def test_one_car_is_still_found_whatever_the_prefix_says():
+    """The whole-platform map is what lets a single car's card work with the
+    README's example prefix pasted as it stands, or with every id renamed.
+    With one car there is no other car to mistake it for, so that stays."""
+    for tag in ALL_TAGS:
+        script = f"""() => {{
+            const el = document.createElement({json.dumps(tag)});
+            document.body.appendChild(el);
+            el.setConfig({{ prefix: "my_geely_ex5" }});
+            el.hass = window.mkHass({{}});
+            return {{ battery: el._eid("sensor", "battery"),
+                      text: el.shadowRoot.textContent }};
+        }}"""
+        got = _evaluate(script)
+        assert got["battery"] == "sensor.car_battery", (tag, got)
+        assert "61" in got["text"], (tag, got["text"][:80])
+
+
+def test_a_renamed_entity_on_the_same_car_still_resolves_beside_a_second_car():
+    """The scoping must not cost the rename fallback it sits inside: with the
+    hybrid present, an E2 whose speed sensor was renamed still finds it, because
+    the renamed entity stays on the E2's device."""
+    script = f"""() => {{
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({{ prefix: "car" }});
+        const hass = window.mkHass({{}});
+        {_second_car_with_a_tank()}
+        delete hass.states["sensor.car_speed"];
+        hass.states["sensor.my_e2_speed"] =
+          {{ entity_id: "sensor.my_e2_speed", state: "0", attributes: {{}} }};
+        hass.entities["sensor.my_e2_speed"] = {{ platform: "geely_connect_ex2", device_id: "d" }};
+        hass.states["sensor.other_speed"] =
+          {{ entity_id: "sensor.other_speed", state: "0", attributes: {{}} }};
+        hass.entities["sensor.other_speed"] = {{ platform: "geely_connect_ex2", device_id: "d2" }};
+        el.hass = hass;
+        return el._eid("sensor", "speed");
+    }}"""
+    assert _evaluate(script) == "sensor.my_e2_speed"
+
+
+def test_the_mini_card_says_it_with_the_number_because_it_has_nothing_else():
+    """It shows no bar and no percentage on any car by design."""
+    ev = _mount("geely-card-mini", _energy_probe())
+    assert ev["headline"].strip() == "256", ev
+    assert ev["bars"] == 0, ev
+
+
+# ------------------------------------------------ #37: miles, not just km
+
+def test_the_range_label_follows_the_entity_rather_than_saying_km():
+    """Home Assistant converts a distance entity when an owner picks miles in
+    its settings - the state arrives already converted, with `mi` on it. The
+    card used to print the converted number under a hard-coded "km", which is
+    worse than not supporting miles at all: the number is right and the label
+    lies about it (#37)."""
+    for tag in CARD_TAGS:
+        got = _mount(tag, """(() => {
+            const u = el.shadowRoot.querySelector(".u");
+            return u ? u.textContent.trim() : null;
+        })()""", rangeUnit="mi")
+        assert got == "mi", (tag, got)
+    # And the default is unchanged for everyone who never touches it.
+    assert _mount("geely-card", """
+        el.shadowRoot.querySelector(".u").textContent.trim()""") == "km"
+
+
+def test_the_driving_banner_speed_follows_its_entity_too():
+    for tag in ("geely-card", "geely-card-top"):
+        got = _mount(tag, """
+            el.shadowRoot.textContent.replace(/\\s+/g, " ")""",
+                     speed="63", speedUnit="mph", engine="Running")
+        assert "63 mph" in got, (tag, got[:200])
+        assert "km/h" not in got, (tag, got[:200])
+
+
+# --------------------------------- #42: the precision the owner asked for
+
+_PRECISION_SCRIPT = r"""() => {
+    const mk = (withFmt) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        // What Home Assistant hands a card once it converts km to miles: the
+        // full float, with the chosen precision held in the entity registry
+        // rather than on the state.
+        hass.states["sensor.car_total_mileage"] = {
+            entity_id: "sensor.car_total_mileage", state: "7730.479002662467",
+            attributes: {unit_of_measurement: "mi", device_class: "distance"}};
+        if (withFmt) {
+            hass.formatEntityState = (st) => Math.round(Number(st.state)) + " mi";
+        }
+        el.hass = hass;
+        return [...el.shadowRoot.querySelectorAll(".row")]
+            .map((r) => r.textContent.replace(/\s+/g, " ").trim())
+            .filter((t) => t.indexOf("Odometer") === 0)[0];
+    };
+    return {formatted: mk(true), fallback: mk(false)};
+}"""
+
+
+def test_a_row_prints_the_number_the_way_home_assistant_would():
+    """The card read `state` directly, which is the raw value. That is
+    invisible until Home Assistant converts one: an odometer switched to miles
+    arrives as 7730.479002662467 and every digit was printed (#42).
+
+    The precision is registry data, not state data, so the card asks the
+    frontend to format rather than reimplementing rounding it would get subtly
+    wrong across distances, pressures and temperatures."""
+    got = _evaluate(_PRECISION_SCRIPT)
+    assert got["formatted"] == "Odometer7730 mi", got
+
+
+def test_a_home_assistant_without_the_formatter_still_gets_a_value():
+    """The fallback is exactly what the card showed before, so an older Home
+    Assistant loses nothing - a blank row would be a worse bug than an
+    over-precise one."""
+    got = _evaluate(_PRECISION_SCRIPT)
+    assert got["fallback"] == "Odometer7730.479002662467 mi", got
+
+
+# --------------------------- #47: the Service in cell and the grid it widened
+
+_SERVICE_SCRIPT = r"""(arg) => {
+    const out = {};
+    for (const tag of ["geely-card", "geely-card-top"]) {
+      const el = document.createElement(tag);
+      document.body.appendChild(el);
+      el.setConfig({});
+      el.style.width = arg.width;
+      const hass = window.mkHass({});
+      // The whole block, because 1fr columns are sized against every row: two
+      // of them leave the long cell room the real card never gives it.
+      const put = (id, st, u) => { hass.states[id] = {entity_id: id, state: st,
+          attributes: {unit_of_measurement: u}}; };
+      put("sensor.car_total_mileage", "3192.60518571542", "mi");
+      put("sensor.car_trip_meter", "3192.72945995387", "mi");
+      put("sensor.car_average_consumption", "15.9", "kWh/100km");
+      put("sensor.car_efficiency", "3.908", "mi/kWh");
+      // A miles install: both halves arrive converted, with the precision in
+      // the registry rather than on the state.
+      put("sensor.car_days_to_service", "619", "d");
+      put("sensor.car_distance_to_service", "16818.0326890957", "mi");
+      if (arg.withFmt) {
+        hass.formatEntityState = (st) => {
+          const u = st.attributes.unit_of_measurement || "";
+          const n = u === "mi"
+            ? Math.round(Number(st.state)).toLocaleString("en") : st.state;
+          return u ? `${n} ${u}` : `${n}`;
+        };
+      }
+      el.hass = hass;
+      const grid = [...el.shadowRoot.querySelectorAll(".grid.sec")].pop();
+      const svc = [...grid.querySelectorAll(".row")].find(
+          (r) => r.textContent.indexOf("Service in") >= 0);
+      const b = svc.querySelector("b");
+      out[tag] = {
+        text: svc.textContent.replace(/\s+/g, " ").trim(),
+        gridOverflow: Math.round(grid.scrollWidth - grid.clientWidth),
+        valueClipped: b.scrollWidth > b.clientWidth,
+        clipped: [...grid.querySelectorAll(".row")].filter((r) => {
+          const l = r.querySelector("span"), v = r.querySelector("b");
+          return (l && l.scrollWidth > l.clientWidth)
+              || (v && v.scrollWidth > v.clientWidth);
+        }).map((r) => r.textContent.replace(/\s+/g, " ").trim()),
+      };
+      el.remove();
+    }
+    return out;
+}"""
+
+
+def test_the_service_row_prints_the_owners_unit():
+    """This cell passed its own `value`, so it never reached `_fmt`: it printed
+    the raw state and appended a hardcoded " km". On a miles install that reads
+    "16818.0326890957 km", wrong on both counts (#47). Asserted at a width
+    where the value fits, and pinned as unclipped, so the text this claims is
+    on screen really is."""
+    got = _evaluate(_SERVICE_SCRIPT, arg={"width": "460px", "withFmt": True})
+    for tag, r in got.items():
+        assert r["text"] == "Service in619 d / 16,818 mi", (tag, r)
+        assert not r["valueClipped"], (tag, r)
+
+
+def test_the_service_row_drops_the_hardcoded_unit_without_a_formatter():
+    """The fallback path changed too, since the old code appended " km"
+    whatever the entity said. An older Home Assistant now gets the entity's own
+    unit rather than a wrong one."""
+    got = _evaluate(_SERVICE_SCRIPT, arg={"width": "460px", "withFmt": False})
+    for tag, r in got.items():
+        assert r["text"] == "Service in619 d / 16818.0326890957 mi", (tag, r)
+
+
+def test_the_pair_stacks_rather_than_shortening_anything_on_a_phone():
+    """A 1fr track floors at min-content, so one long cell widened the grid and
+    pushed the right-hand column off screen (#47). Shortening the value only
+    moved the problem: at 360px two columns ellipsise a label and a reading.
+    One column at full width clips nothing, so the pair stacks."""
+    got = _evaluate(_SERVICE_SCRIPT, arg={"width": "360px", "withFmt": True})
+    for tag, r in got.items():
+        assert r["gridOverflow"] == 0, (tag, r)
+        assert r["clipped"] == [], (tag, r["clipped"])
+
+
+# ----------------------------------- #49: the banner's kW was a string literal
+
+_BANNER_SCRIPT = r"""(arg) => {
+    const out = {};
+    for (const tag of ["geely-card", "geely-card-top"]) {
+      const el = document.createElement(tag);
+      document.body.appendChild(el);
+      el.setConfig({});
+      const hass = window.mkHass({charging: true});
+      hass.states["sensor.car_charging_power"] = {
+          entity_id: "sensor.car_charging_power", state: arg.state,
+          attributes: {unit_of_measurement: arg.unit, device_class: "power"}};
+      if (arg.withFmt) {
+        hass.formatEntityState = (st) =>
+            `${Number(st.state).toLocaleString("en")} ${st.attributes.unit_of_measurement}`;
+      }
+      el.hass = hass;
+      const status = el.shadowRoot.querySelector(".status");
+      out[tag] = status ? status.textContent.replace(/\s+/g, " ").trim() : null;
+      el.remove();
+    }
+    return out;
+}"""
+
+
+def test_the_charging_banner_reads_the_entitys_own_unit():
+    """The banner appended a literal " kW" to the raw state - the last cell in
+    the card doing so (#49). Invisible while kW is the default, and wrong by
+    three orders of magnitude the day an owner switches the entity to watts:
+    6830 W printed as "6830 kW"."""
+    got = _evaluate(_BANNER_SCRIPT,
+                    arg={"state": "6830", "unit": "W", "withFmt": True})
+    for tag, text in got.items():
+        assert "6,830 W" in text, (tag, text)
+        assert "kW" not in text, (tag, text)
+
+
+def test_the_charging_banner_fallback_still_shows_power():
+    got = _evaluate(_BANNER_SCRIPT,
+                    arg={"state": "6.83", "unit": "kW", "withFmt": False})
+    for tag, text in got.items():
+        assert "6.83 kW" in text, (tag, text)
+
+
+# ------------------------ opt-in compact charging countdown (charging_countdown)
+
+_COMPACT_COUNTDOWN_SCRIPT = r"""(arg) => {
+    const el = document.createElement("geely-card-compact");
+    document.body.appendChild(el);
+    el.setConfig(arg.cfg);
+    const hass = window.mkHass({});
+    hass.states["sensor.car_charging_power"] = {
+        entity_id: "sensor.car_charging_power", state: arg.power,
+        attributes: { unit_of_measurement: "kW", device_class: "power" } };
+    if (arg.completeMins !== null) {
+        const iso = new Date(Date.now() + arg.completeMins * 60000).toISOString();
+        hass.states["sensor.car_charge_complete"] = {
+            entity_id: "sensor.car_charge_complete", state: iso,
+            attributes: { device_class: "timestamp" } };
+    }
+    el.hass = hass;
+    const status = el.shadowRoot.querySelector(".status.charging");
+    const chip = [...el.shadowRoot.querySelectorAll(".chip")]
+        .find(c => /kW|Ready|Charging/.test(c.textContent));
+    const out = {
+        status: status ? status.textContent.replace(/\s+/g, " ").trim() : null,
+        chip: chip ? chip.textContent.replace(/\s+/g, " ").trim() : null,
+        tick: !!el._minuteTick,
+    };
+    el.remove();   // disconnectedCallback clears the tick timer
+    return out;
+}"""
+
+
+def test_compact_charging_countdown_moves_power_up_and_shows_ready_and_left():
+    """With `charging_countdown: true` the live power becomes a status line under
+    the title (like the full card) and the chip becomes a ready-by + time-left
+    readout."""
+    got = _evaluate(_COMPACT_COUNTDOWN_SCRIPT,
+                    arg={"cfg": {"charging_countdown": True},
+                         "power": "1.7", "completeMins": 135})
+    assert got["status"] and "1.7 kW" in got["status"], got
+    assert got["chip"] and "Ready" in got["chip"] and "left" in got["chip"], got
+    assert "kW" not in got["chip"], got          # power moved to the status line
+    assert got["tick"] is True, got              # a live countdown is ticking
+
+
+def test_compact_charging_default_keeps_the_kw_chip_and_no_top_line():
+    """Unset (the default), the card is unchanged: the kW chip stays and no
+    charging status line appears, so existing users see no difference."""
+    got = _evaluate(_COMPACT_COUNTDOWN_SCRIPT,
+                    arg={"cfg": {}, "power": "1.7", "completeMins": 135})
+    assert got["status"] is None, got
+    assert got["chip"] and "1.7 kW" in got["chip"], got
+    assert "Ready" not in (got["chip"] or ""), got
+    assert got["tick"] is False, got
+
+
+def test_compact_charging_countdown_falls_back_without_a_finish_time():
+    """Opted in and charging but the car has not reported a finish time yet: the
+    chip reads plainly 'Charging' and nothing ticks - a countdown needs a target."""
+    got = _evaluate(_COMPACT_COUNTDOWN_SCRIPT,
+                    arg={"cfg": {"charging_countdown": True},
+                         "power": "1.7", "completeMins": None})
+    assert got["status"] and "1.7 kW" in got["status"], got
+    assert got["chip"] and "Charging" in got["chip"], got
+    assert "Ready" not in got["chip"], got
+    assert got["tick"] is False, got
+
+
+def test_compact_charging_countdown_stops_ticking_when_charging_ends():
+    """The once-a-minute self-render is armed only while a countdown is shown and
+    cleared the moment charging stops, so a parked car is not re-rendering
+    forever."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        el.setConfig({ charging_countdown: true });
+        const on = window.mkHass({});
+        on.states["sensor.car_charging_power"] = { entity_id: "sensor.car_charging_power",
+            state: "1.7", attributes: { unit_of_measurement: "kW", device_class: "power" } };
+        on.states["sensor.car_charge_complete"] = { entity_id: "sensor.car_charge_complete",
+            state: new Date(Date.now() + 3600000).toISOString(),
+            attributes: { device_class: "timestamp" } };
+        el.hass = on;
+        const during = !!el._minuteTick;
+        el.hass = window.mkHass({});   // no charging_power -> not charging
+        const after = !!el._minuteTick;
+        el.remove();
+        return { during, after };
+    }""")
+    assert got["during"] is True, got
+    assert got["after"] is False, got
+
+
+# ------------------------------------------- #29: the climate row on a phone
+
+_ROWS_PROBE = """(() => {
+    el.style.width = arguments0.width;
+    return [...el.shadowRoot.querySelectorAll(".crow")].map((r) => ({
+        cls: r.className,
+        lines: new Set([...r.children].map(
+            (k) => Math.round(k.getBoundingClientRect().top))).size,
+        overflow: Math.round(r.scrollWidth - r.clientWidth),
+    }));
+})()"""
+
+
+def _rows(tag, width, **hass_opts):
+    """Every climate row's line count at a given CARD width - not viewport."""
+    probe = _ROWS_PROBE.replace("arguments0", json.dumps({"width": width}))
+    return _mount(tag, probe, **hass_opts)
+
+
+def test_the_temperature_row_stays_on_one_line_on_a_phone():
+    """The stepper and the two rapid presets are one row, and at phone width
+    Rapid cool dropped to a line of its own with a gap beside Rapid heat (#29).
+
+    390px is a card on a phone; it is also a column in a desktop dashboard,
+    which is why the rule behind this is a container query rather than a
+    viewport media query - the viewport says nothing about how wide the card
+    got. Widths below this ellipsise the labels instead of wrapping, so the
+    row is one line either way."""
+    for tag in ("geely-card", "geely-card-top"):
+        for width in ("330px", "390px", "500px"):
+            rows = _rows(tag, width)
+            temp = [r for r in rows if "temprow" in r["cls"]]
+            assert len(temp) == 1, (tag, width, rows)
+            assert temp[0]["lines"] == 1, (tag, width, temp)
+            assert temp[0]["overflow"] == 0, f"{tag} {width} overflows: {temp}"
+
+
+def test_only_the_temperature_row_is_pinned_to_one_line():
+    """The seat and air rows carry three to five buttons and are meant to wrap.
+    Pinning them too would ellipsise every label, so the rule is scoped to the
+    one row - and this is what says so."""
+    rows = _rows("geely-card", "390px",
+                 seats={"heatDriver": "High", "ventPassenger": "Medium"})
+    others = [r for r in rows if "temprow" not in r["cls"]]
+    assert others, "no seat rows rendered - the fixture stopped covering this"
+    for r in others:
+        assert "wrap" in r["cls"] and "nowrap" not in r["cls"], r
+
+
+# ------------------------------------- seat heating and cooling on the big cards
+
+_SEAT_PROBE = """(() => {
+    const label = (sel) => [...el.shadowRoot.querySelectorAll(sel)]
+        .map((n) => n.textContent.replace(/\\s+/g, " ").trim());
+    return {
+        headings: label(".csub"),
+        buttons: [...el.shadowRoot.querySelectorAll('[data-act^="seat_"]')]
+            .map((b) => ({ act: b.dataset.act,
+                           text: b.textContent.replace(/\\s+/g, " ").trim(),
+                           lit: b.classList.contains("on") })),
+    };
+})()"""
+
+
+def test_the_big_cards_offer_seat_heating_and_cooling_per_seat():
+    """One button per seat per feature, each showing its own level. The card is
+    where these are reachable in one tap - the entities themselves are selects
+    buried in the device page."""
+    for tag in ("geely-card", "geely-card-top"):
+        got = _mount(tag, _SEAT_PROBE, seats={"heatDriver": "High",
+                                              "ventPassenger": "Medium"})
+        assert any("Seat heating" in h for h in got["headings"]), (tag, got)
+        assert any("Seat cooling" in h for h in got["headings"]), (tag, got)
+        acts = {b["act"]: b for b in got["buttons"]}
+        assert set(acts) == {"seat_heat_driver", "seat_heat_passenger",
+                             "seat_vent_driver", "seat_vent_passenger"}, (tag, acts)
+        assert "High" in acts["seat_heat_driver"]["text"], (tag, acts)
+        assert "Medium" in acts["seat_vent_passenger"]["text"], (tag, acts)
+        # A seat that is actually on has to look different from one that is off.
+        assert acts["seat_heat_driver"]["lit"] is True, (tag, acts)
+        assert acts["seat_heat_passenger"]["lit"] is False, (tag, acts)
+
+
+_ACTION_ROW = """[...el.shadowRoot.querySelectorAll(".actions [data-act]")]
+    .map((b) => b.dataset.act)"""
+
+_ALL_ACTIONS = ["lock", "unlock", "climate", "defrost", "vent", "trunk", "find", "refresh"]
+
+
+def test_hide_leaves_out_only_what_it_lists():
+    """`hide:` is set per card (#92): an owner whose car has no heated seats
+    hides that row and the trunk button on their own card. With no `hide:`
+    every card draws exactly what it drew before the option."""
+    seats = {"heatDriver": "Off", "ventPassenger": "Off"}
+    for tag in ("geely-card", "geely-card-top"):
+        assert _mount(tag, _ACTION_ROW) == _ALL_ACTIONS, tag
+        got = _mount(tag, _SEAT_PROBE, seats=seats)
+        assert {b["act"] for b in got["buttons"]} == {
+            "seat_heat_driver", "seat_heat_passenger",
+            "seat_vent_driver", "seat_vent_passenger"}, (tag, got)
+
+        cfg = {"hide": ["trunk", "Seat_Heating", "no_such_part"]}
+        assert _mount(tag, _ACTION_ROW, cfg=cfg) == [
+            a for a in _ALL_ACTIONS if a != "trunk"], tag
+        got = _mount(tag, _SEAT_PROBE, cfg=cfg, seats=seats)
+        assert {b["act"] for b in got["buttons"]} == {
+            "seat_vent_driver", "seat_vent_passenger"}, (tag, got)
+        assert not any("Seat heating" in h for h in got["headings"]), (tag, got)
+        assert any("Seat cooling" in h for h in got["headings"]), (tag, got)
+
+        cfg = {"hide": ["seat_cooling", "lock", "refresh"]}
+        assert _mount(tag, _ACTION_ROW, cfg=cfg) == [
+            a for a in _ALL_ACTIONS if a not in ("lock", "refresh")], tag
+        got = _mount(tag, _SEAT_PROBE, cfg=cfg, seats=seats)
+        assert {b["act"] for b in got["buttons"]} == {
+            "seat_heat_driver", "seat_heat_passenger"}, (tag, got)
+    # Not a list: ignored, rather than hiding every name it happens to contain.
+    assert _mount("geely-card", _ACTION_ROW, cfg={"hide": "trunk"}) == _ALL_ACTIONS
+
+
+def test_a_trim_without_heated_seats_gets_no_row_at_all():
+    """Better than a button that cannot do anything: the row is absent."""
+    got = _mount("geely-card", _SEAT_PROBE)
+    assert got["buttons"] == [], got
+    assert not any("Seat" in h for h in got["headings"]), got
+
+
+def test_only_the_advertised_seats_appear():
+    got = _mount("geely-card", _SEAT_PROBE,
+                 seats={"heatPassenger": None, "ventDriver": None,
+                        "ventPassenger": None, "heatDriver": "Low"})
+    assert [b["act"] for b in got["buttons"]] == ["seat_heat_driver"], got
+    assert any("Seat heating" in h for h in got["headings"]), got
+    assert not any("Seat cooling" in h for h in got["headings"]), got
+
+
+def test_tapping_a_seat_steps_to_the_next_level_and_wraps():
+    """Off -> Low -> Medium -> High -> Off, so one control reaches every level
+    without a dropdown."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        // cooldown: 0 - the gate between commands is what this test is not
+        // about, and two taps in a row is exactly what it holds back.
+        el.setConfig({ cooldown: 0 });
+        const hass = window.mkHass({ seats: { heatDriver: "Medium" } });
+        el.hass = hass;
+        el._onAction("seat_heat_driver");
+        hass.states["select.car_seat_heat_driver"].state = "High";
+        el._onAction("seat_heat_driver");
+        return hass.serviceCalls.map((c) => [c[0], c[1], c[2].option]);
+    }"""
+    assert _evaluate(script) == [["select", "select_option", "High"],
+                                ["select", "select_option", "Off"]]
+
+
+def test_the_seat_buttons_are_locked_while_driving_like_everything_else():
+    got = _mount("geely-card", """[...el.shadowRoot.querySelectorAll('[data-act^="seat_"]')]
+                     .filter((b) => !b.hasAttribute("disabled")).length""",
+                 seats={"heatDriver": "High"}, speed="63", engine="Running")
+    assert got == 0, f"{got} seat buttons stayed live on a moving car"
+
+
+# ---------------------------------------- navigating to where the car is parked
+
+def test_the_big_cards_link_to_the_car_in_maps_and_waze():
+    probe = """[...el.shadowRoot.querySelectorAll("a.nav")]
+                 .map((a) => [a.textContent.trim(), a.getAttribute("href"),
+                              a.getAttribute("target"), a.getAttribute("rel")])"""
+    for tag in ("geely-card", "geely-card-top"):
+        got = _mount(tag, probe, at=[32.0853, 34.7818])
+        assert len(got) == 2, (tag, got)
+        (m_label, m_href, m_t, m_rel), (w_label, w_href, _, _) = got
+        assert m_label == "Maps" and w_label == "Waze", got
+        assert "google.com/maps/dir/" in m_href and "32.085300,34.781800" in m_href, got
+        assert "waze.com/ul?ll=32.085300,34.781800" in w_href and "navigate=yes" in w_href, got
+        # Opening a map must not navigate the dashboard away, or leak the referrer.
+        assert m_t == "_blank" and "noopener" in m_rel, got
+
+
+def test_no_link_when_the_car_has_not_reported_where_it_is():
+    """A link to 0,0 sends the owner to the Atlantic. No position, no button."""
+    probe = 'el.shadowRoot.querySelectorAll("a.nav").length'
+    assert _mount("geely-card", probe) == 0
+    assert _mount("geely-card", probe, at=[0, 0]) == 0
+
+
+def test_the_navigation_links_stay_usable_while_the_car_is_driving():
+    """They open a map; they do not command the car. Someone whose car is being
+    driven away is exactly who wants to see where it is."""
+    probe = """[...el.shadowRoot.querySelectorAll("a.nav")]
+                 .filter((a) => !a.hasAttribute("disabled")).length"""
+    assert _mount("geely-card", probe, at=[32.1, 34.8],
+                  speed="63", engine="Running") == 2
+
+
+# ------------------------------------------ one command at a time, with a gap
+
+def test_a_second_tap_during_the_wait_is_not_sent():
+    """The car refuses a command that arrives while it is still executing the
+    last one, and the refused command is dropped rather than queued - so the tap
+    is lost and the owner gets an error toast. Holding it back here is the
+    difference between one working command and one working plus one lost."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        el.hass = hass;
+        el._onAction("find");
+        el._onAction("find");
+        el._onAction("defrost");
+        return hass.serviceCalls.map((c) => c[0] + "." + c[1]);
+    }"""
+    assert _evaluate(script) == ["button.press"]
+
+
+def test_cooldown_zero_turns_the_gate_off_for_anyone_who_wants_it_off():
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0 });
+        const hass = window.mkHass({});
+        el.hass = hass;
+        el._onAction("find");
+        el._onAction("find");
+        return hass.serviceCalls.length;
+    }"""
+    assert _evaluate(script) == 2
+
+
+def test_the_stepper_moves_the_number_now_and_tells_the_car_once():
+    """Three taps from 22 to 23.5 used to be three commands, two of them dropped
+    with "the last request has not yet been executed". The display has to keep up
+    with the finger, and the car has to hear one number."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        el.hass = hass;
+        const shown = () => el.shadowRoot.querySelector(".tval").textContent.trim();
+        el._onAction("tempup"); el._onAction("tempup"); el._onAction("tempup");
+        const afterTaps = { shown: shown(), sent: hass.serviceCalls.length };
+        setTimeout(() => done({ afterTaps,
+            sent: hass.serviceCalls.map((c) => c[2].temperature) }), 1600);
+    })"""
+    got = _evaluate(script, timeout=8000)
+    assert got["afterTaps"] == {"shown": "23.5\u00b0", "sent": 0}, got
+    assert got["sent"] == [23.5], got
+
+
+def test_a_command_the_car_refused_because_it_was_busy_is_retried_once():
+    """A refused command never ran, so a retry is the only way it happens - and
+    that is a different thing from the second command this project reverted in
+    v1.21.5, which raced a first one that *was* running."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0.05 });
+        const hass = window.mkHass({});
+        let attempts = 0;
+        hass.callService = () => {
+            attempts += 1;
+            return attempts === 1
+              ? Promise.reject({ message: "The last request has not yet been executed, please send the command later!" })
+              : Promise.resolve();
+        };
+        el.hass = hass;
+        el._onAction("find");
+        setTimeout(() => done(attempts), 900);
+    })"""
+    assert _evaluate(script, timeout=8000) == 2
+
+
+def test_a_real_refusal_is_not_retried_and_still_reaches_the_user():
+    """Only "still busy" earns a retry. Anything else is the car saying no, and
+    hiding it would leave the owner believing a command worked."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0.05 });
+        const hass = window.mkHass({});
+        let attempts = 0, surfaced = null;
+        hass.callService = () => {
+            attempts += 1;
+            return Promise.reject({ message: "feature not available on this vehicle" });
+        };
+        el.hass = hass;
+        // The card raises its own toast, the way Home Assistant's cards do.
+        el.addEventListener("hass-notification", (e) => { surfaced = e.detail.message; });
+        el._onAction("find");
+        addEventListener("unhandledrejection", (e) => e.preventDefault());
+        setTimeout(() => done({ attempts, surfaced }), 700);
+    })"""
+    got = _evaluate(script, timeout=8000)
+    assert got["attempts"] == 1, got
+    assert got["surfaced"] == "Geely: feature not available on this vehicle", got
+
+
+_BUSY = "The last request has not yet been executed, please send the command later!"
+
+
+def test_a_busy_unlock_is_not_sent_again_after_the_car_was_locked():
+    """The quiet retry did not look at what happened since: an Unlock refused
+    as busy went out again two waits later, over a Lock sent in between, and
+    the car was left open. The retry never knew of the Lock - from this
+    card, from another one, from the Geely app - and a timer cannot ask. So
+    a command that opens the car is never sent by a timer: refused as busy,
+    it is said, and the owner presses again. A Lock pressed during the
+    refusal's own wait is held back, as after any refusal; one pressed after
+    it goes out and stays the last word."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0.2 });
+        const hass = window.mkHass({});
+        const calls = [];
+        let surfaced = null;
+        hass.callService = (domain, service) => {
+            calls.push(`${domain}.${service}`);
+            return calls.length === 1
+              ? Promise.reject({ message: "%s" })
+              : Promise.resolve();
+        };
+        el.hass = hass;
+        el.addEventListener("hass-notification", (e) => { surfaced = e.detail.message; });
+        addEventListener("unhandledrejection", (e) => e.preventDefault());
+        tapTwice(el, "unlock");
+        // One Lock inside the refusal's wait (200 ms), one after the moment
+        // the old second try came due (400 ms).
+        setTimeout(() => el._onAction("lock"), 30);
+        setTimeout(() => el._onAction("lock"), 450);
+        setTimeout(() => done({ calls, surfaced }), 1200);
+    })""" % _BUSY
+    got = _evaluate(script, timeout=8000)
+    assert got["calls"] == ["lock.unlock", "lock.lock"], got
+    assert got["surfaced"] == f"Geely: {_BUSY}", got
+
+
+def test_no_command_that_opens_the_car_is_retried_and_a_closing_one_still_is():
+    """Each action that opens something - the doors, the tailgate, the front
+    trunk, the windows, the roof and its shade, the window vent, and rapid
+    cooling, which cracks the windows - is sent once and its busy refusal is
+    said. Lock, a close, rapid warming and the rest keep the quiet second
+    try."""
+    script = """() => Promise.all(%s.map(([action, taps]) => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0.05 });
+        const hass = window.mkHass({});
+        const calls = [];
+        let surfaced = null;
+        hass.callService = (domain, service, data) => {
+            calls.push(`${domain}.${service} ${data.entity_id}`);
+            return calls.length === 1
+              ? Promise.reject({ message: "%s" })
+              : Promise.resolve();
+        };
+        el.hass = hass;
+        el.addEventListener("hass-notification", (e) => { surfaced = e.detail.message; });
+        addEventListener("unhandledrejection", (e) => e.preventDefault());
+        if (taps === 2) tapTwice(el, action);
+        else el._onAction(action);
+        setTimeout(() => { el.remove(); done({ action, calls, surfaced }); }, 600);
+    })))""" % (json.dumps([["unlock", 2], ["trunk", 2], ["frunk", 2],
+                           ["windows_open", 2], ["vent", 1], ["rapidcool", 1],
+                           ["lock", 1], ["windows_close", 1], ["find", 1],
+                           ["rapidheat", 1]]), _BUSY)
+    got = {r["action"]: r for r in _evaluate(script, timeout=15000)}
+    for action in ("unlock", "trunk", "frunk", "windows_open",
+                   "vent", "rapidcool"):
+        assert len(got[action]["calls"]) == 1, got[action]
+        assert got[action]["surfaced"] == f"Geely: {_BUSY}", got[action]
+    assert got["rapidcool"]["calls"][0].startswith("climate.set_preset_mode"), got["rapidcool"]
+    for action in ("lock", "windows_close", "find", "rapidheat"):
+        calls = got[action]["calls"]
+        assert len(calls) == 2 and calls[0] == calls[1], got[action]
+        assert got[action]["surfaced"] is None, got[action]
+
+
+def test_a_refusal_in_the_pop_up_or_after_the_card_left_still_reaches_home_assistant():
+    """Home Assistant shows a card's toast from its own root element. The
+    summary cards' pop-up sits in a dialog under <body>, outside that
+    element, and so does a card taken off the page while its command was in
+    flight: their toasts went nowhere. Now that a busy Unlock is said rather
+    than sent again, the toast is the only sign it did not go out. A card
+    inside the root still says it once."""
+    script = """() => new Promise((done) => {
+        const root = document.createElement("home-assistant");
+        document.body.appendChild(root);
+        const got = [];
+        root.addEventListener("hass-notification", (e) => got.push(e.detail.message));
+        addEventListener("unhandledrejection", (e) => e.preventDefault());
+        const mk = (parent, answer) => {
+            const el = document.createElement("geely-card");
+            parent.appendChild(el);
+            el.setConfig({ cooldown: 0.05 });
+            const hass = window.mkHass({});
+            hass.callService = answer;
+            el.hass = hass;
+            return el;
+        };
+        const refuse = () => Promise.reject({ message: "%s" });
+        // Inside Home Assistant's root, as a card on a dashboard is.
+        const inside = mk(root, refuse);
+        tapTwice(inside, "unlock");
+        // In a dialog under <body>, as the pop-up is.
+        const dlg = document.createElement("dialog");
+        document.body.appendChild(dlg);
+        const popped = mk(dlg, refuse);
+        tapTwice(popped, "unlock");
+        // Taken off the page while its command is in flight.
+        let answer;
+        const gone = mk(document.body, () => new Promise((_, no) => { answer = no; }));
+        tapTwice(gone, "unlock");
+        gone.remove();
+        answer({ message: "%s" });
+        setTimeout(() => done(got), 400);
+    })""" % (_BUSY, _BUSY)
+    got = _evaluate(script, timeout=8000)
+    assert got == [f"Geely: {_BUSY}"] * 3, got
+
+
+def test_a_double_tap_does_not_confirm_what_it_armed():
+    """The first tap draws "sure?" on the button, and a double tap - or a
+    click that bounces - put its second half there before anyone could read
+    it: Unlock went out on what was one gesture. A tap inside the least gap
+    is ignored and leaves the button armed; one after it unlocks.
+
+    The gap is measured between the taps, not between the handlers: on a
+    slow tablet the second half waits behind the render the first one
+    caused. Here two clicks made together are handled 700 ms apart, with a
+    long task between them, and still do not confirm."""
+    script = """() => new Promise((done) => {
+        const mk = () => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({});
+            return el;
+        };
+        const sent = (el) => el._hass.serviceCalls.map((c) => `${c[0]}.${c[1]} ${c[2].entity_id}`);
+        const q = (el) => el.shadowRoot.querySelector('[data-act="unlock"]');
+        const out = {};
+        const el = mk();
+        q(el).click(); q(el).click();
+        out.double = [sent(el).length, q(el).classList.contains("armed")];
+        const slow = mk();
+        const first = new MouseEvent("click"), second = new MouseEvent("click");
+        q(slow).dispatchEvent(first);
+        const until = performance.now() + 700;
+        while (performance.now() < until) { /* a long task: a slow tablet's render */ }
+        q(slow).dispatchEvent(second);
+        out.queued = [sent(slow).length, q(slow).classList.contains("armed")];
+        // A throw inside a timer would leave this promise pending for good.
+        setTimeout(() => {
+            try {
+                q(el).click();
+                out.later = [sent(el), q(el).classList.contains("armed")];
+                q(slow).click();
+                out.slowLater = sent(slow);
+            } catch (e) { out.error = String(e); }
+            done(out);
+        }, 650);
+    })"""
+    got = _evaluate(script, timeout=8000)
+    assert got["double"] == [0, True], got
+    assert got["queued"] == [0, True], got
+    assert got["later"] == [["lock.unlock lock.car_doors"], False], got
+    assert got["slowLater"] == ["lock.unlock lock.car_doors"], got
+
+
+def _with_page(act):
+    """Load the card like _evaluate, then hand the page to `act`, for the
+    cases that need real input: a key held down repeats, and only real key
+    events press a focused button."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        skip("playwright not installed")
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.launch(headless=True)
+    except Exception as e:                       # no browser build present
+        pw.stop()
+        skip(f"chromium unavailable: {str(e)[:60]}")
+    try:
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        _load(page, False)
+        page.wait_for_function(
+            "() => window.mkHass && !!customElements.get('geely-card')", timeout=4000)
+        value = act(page)
+        assert not errors, f"the card threw: {errors}"
+        return value
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_a_held_enter_neither_confirms_nor_loses_the_button():
+    """Enter on a focused button presses it, and a held Enter repeats. On the
+    full card the arming render dropped the focus, so a keyboard user had to
+    find Unlock again to confirm; in the compact card's windows menu the
+    focus stayed, and a held Enter opened the windows. Now the focus comes
+    back to the re-drawn button, a repeat presses nothing, and a fresh press
+    confirms."""
+    def act(page):
+        out = {}
+        page.evaluate("""() => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({});
+            window.full = el;
+            el.shadowRoot.querySelector('[data-act="unlock"]').focus();
+        }""")
+        page.keyboard.down("Enter")                 # arms
+        page.wait_for_timeout(700)
+        page.keyboard.down("Enter")                 # still held: a repeat
+        out["full_held"] = page.evaluate("""() => [window.full._hass.serviceCalls.length,
+            (window.full.shadowRoot.activeElement || {}).dataset
+              ? window.full.shadowRoot.activeElement.dataset.act : null]""")
+        page.keyboard.up("Enter")
+        page.keyboard.press("Enter")                # a fresh press
+        out["full_fresh"] = page.evaluate(
+            "() => window.full._hass.serviceCalls.map((c) => c[1])")
+        page.evaluate("""() => {
+            const el = document.createElement("geely-card-compact");
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({ covers: { windows: "open", windowsPos: 8 } });
+            window.compact = el;
+            el.shadowRoot.querySelector('[data-act="windows_menu"]').click();
+            [...document.querySelectorAll("dialog[open] .win-menu button")]
+              .find((b) => b.textContent.trim() === "Open").focus();
+        }""")
+        page.keyboard.down("Enter")                 # arms
+        page.wait_for_timeout(700)
+        page.keyboard.down("Enter")                 # still held: a repeat
+        out["menu_held"] = page.evaluate("() => window.compact._hass.serviceCalls.length")
+        page.keyboard.up("Enter")
+        page.keyboard.press("Enter")                # a fresh press
+        out["menu_fresh"] = page.evaluate(
+            "() => window.compact._hass.serviceCalls.map((c) => c[1])")
+        return out
+    got = _with_page(act)
+    assert got["full_held"] == [0, "unlock"], got
+    assert got["full_fresh"] == ["unlock"], got
+    assert got["menu_held"] == 0, got
+    assert got["menu_fresh"] == ["open_cover"], got
+
+
+def test_an_entity_registered_to_another_integration_is_never_used():
+    """The card joins the prefix and a suffix into an id and used whatever
+    held it. A template lock, or another car's integration, registered at
+    `lock.<prefix>_doors` took the Unlock button. The registry says whose an
+    id is: this car's own lock is found under a renamed id, or under the
+    "_2" Home Assistant gives when the id is taken, and with none, Unlock
+    goes to an id Home Assistant refuses, so nothing is sent to the other."""
+    script = """() => {
+        const run = (ownId) => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({});
+            const hass = window.mkHass({});
+            hass.entities["lock.car_doors"] = { platform: "template" };
+            if (ownId) {
+                hass.states[ownId] = { entity_id: ownId, state: "locked", attributes: {} };
+                hass.entities[ownId] = { platform: "geely_connect_ex2", device_id: "d" };
+            }
+            el.hass = hass;
+            tapTwice(el, "unlock");
+            return hass.serviceCalls.map((c) => c[2].entity_id);
+        };
+        return { renamed: run("lock.my_car_doors"), taken: run("lock.car_doors_2"),
+                 none: run(null) };
+    }"""
+    got = _evaluate(script)
+    assert got["renamed"] == ["lock.my_car_doors"], got
+    assert got["taken"] == ["lock.car_doors_2"], got
+    assert got["none"] == ["lock.car_doors__not_geely"], got
+
+
+def test_a_numbered_id_stands_in_only_where_another_integration_took_the_id():
+    """A "_2" id can be one of this car's own: Trip Meter 2 is
+    `sensor.<prefix>_trip_meter_2`. Read as a renamed Trip Meter it put its
+    reading in the "Trip meter" row whenever Trip Meter 1 was disabled. Only
+    when another integration holds `sensor.<prefix>_trip_meter` does the
+    numbered id stand in for it."""
+    script = """() => {
+        const run = (taken) => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({});
+            const hass = window.mkHass({});
+            hass.states["sensor.car_trip_meter_2"] = { entity_id: "sensor.car_trip_meter_2",
+                state: "167.4", attributes: { unit_of_measurement: "km" } };
+            hass.entities["sensor.car_trip_meter_2"] = { platform: "geely_connect_ex2", device_id: "d" };
+            if (taken) {
+                hass.states["sensor.car_trip_meter"] = { entity_id: "sensor.car_trip_meter",
+                    state: "9999", attributes: { unit_of_measurement: "km" } };
+                hass.entities["sensor.car_trip_meter"] = { platform: "template" };
+            }
+            el.hass = hass;
+            const text = el.shadowRoot.textContent;
+            el.remove();
+            return [el._eid("sensor", "trip_meter"), text.includes("167.4"), text.includes("9999")];
+        };
+        return { disabled: run(false), taken: run(true) };
+    }"""
+    got = _evaluate(script)
+    assert got["disabled"] == ["sensor.car_trip_meter", False, False], got
+    assert got["taken"] == ["sensor.car_trip_meter_2", True, False], got
+
+
+def test_no_car_is_guessed_from_state_ids_alone():
+    """With none of this integration's entities in the registry - none
+    there yet, or none at all - the card guessed the car from state ids: any
+    battery sensor with a climate beside it, which another maker's car has
+    too, Unlock included. Now it finds no car until the registry names one,
+    and binds then. Before the entity list has arrived at all the card says
+    nothing, since Home Assistant draws a dashboard first; with the list in
+    and no car on it, it says no vehicle was found."""
+    # Nothing is tapped until the hass updates have been read: a tap re-draws
+    # the card whatever it watches, and would hide a render the update skipped.
+    script = """() => {
+        const mk = () => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({});
+            return el;
+        };
+        const says = (el) => el.shadowRoot.textContent.includes("No Geely vehicle found");
+        const other = () => {
+            const h = window.mkHass({ entityOrder: ["sensor.car_battery"] });
+            h.entities["sensor.car_battery"] = { platform: "other_cars", device_id: "x" };
+            return h;
+        };
+        const el = mk();
+        el.hass = window.mkHass({ entityOrder: [] });
+        const before = [el._prefix, says(el)];
+        el.hass = other();
+        const none = [el._prefix, says(el)];
+        el.hass = window.mkHass({});
+        const after = [el._prefix, says(el)];
+        // And no send without a car, before the list or with none on it.
+        const sent = [window.mkHass({ entityOrder: [] }), other()].map((h) => {
+            const card = mk();
+            card.hass = h;
+            tapTwice(card, "unlock");
+            return h.serviceCalls.length;
+        });
+        return { before, none, after, sent };
+    }"""
+    got = _evaluate(script)
+    assert got["before"] == [None, False], got
+    assert got["none"] == [None, True], got
+    assert got["after"] == ["car", False], got
+    assert got["sent"] == [0, 0], got
+
+
+def test_a_pop_up_or_the_windows_menu_focuses_no_control_that_sends():
+    """showModal() focuses the first control in a dialog: a button of the
+    pop-up's card, and Open in the compact card's windows menu, where Enter,
+    held or meant for something else, sent it. The dialog itself takes the
+    focus now."""
+    script = """() => {
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({ covers: { windows: "open", windowsPos: 8 } });
+        el._openFullCard();
+        const popUp = document.activeElement;
+        const out = { popUp: [popUp.tagName, popUp === el._expandDialog,
+                              !!(popUp.shadowRoot && popUp.shadowRoot.activeElement)] };
+        el._expandDialog.close();
+        el._onAction("windows_menu");
+        const menu = document.activeElement;
+        out.menu = [menu.tagName, !!menu.querySelector(".win-menu")];
+        return out;
+    }"""
+    got = _evaluate(script)
+    assert got["popUp"] == ["DIALOG", True, False], got
+    assert got["menu"] == ["DIALOG", True], got
+
+
+def test_no_card_says_parked_while_it_says_driving():
+    """#25: the banner said Driving and the buttons were greyed out while the
+    status line two lines above still read "Parked". The line was keyed on raw
+    speed and the lock on the composite - and #21 showed how often those differ:
+    that owner's speed field read 0 for twenty-five minutes of a drive."""
+    probe = """[...el.shadowRoot.querySelectorAll(".status, .chip, .driving span")]
+                 .map((n) => n.textContent.replace(/\\s+/g, " ").trim()).join(" | ")"""
+    for tag in CARD_TAGS:
+        # Moving, and the speed field says 0 - the #21 backend behaviour.
+        text = _mount(tag, probe, speed="0", engine="Running")
+        assert "Parked" not in text, (tag, text)
+        assert "Driving" in text, (tag, text)
+        # And with a real speed the number is still worth showing.
+        text = _mount(tag, probe, speed="63", engine="Running")
+        assert "Parked" not in text, (tag, text)
+    for tag in CARD_TAGS:
+        text = _mount(tag, probe, speed="0", engine="Off")
+        assert "Driving" not in text, (tag, text)
+
+
+def test_the_speed_is_shown_when_the_car_reports_one():
+    probe = 'el.shadowRoot.querySelector(".status").textContent.trim()'
+    for tag in ("geely-card", "geely-card-top"):
+        assert _mount(tag, probe, speed="63", engine="Running") == "Driving · 63 km/h"
+        # No speed to show is not a reason to withhold the fact of driving.
+        assert _mount(tag, probe, speed="0", engine="Running") == "Driving"
+
+
+# --------------------------------- #26, #27: whichever map app the owner uses
+
+def _nav_probe():
+    return """[...el.shadowRoot.querySelectorAll("a.nav")]
+                .map((a) => [a.textContent.trim(), a.getAttribute("href")])"""
+
+
+def test_the_default_pair_is_unchanged_for_anyone_who_has_not_asked():
+    got = _mount("geely-card", _nav_probe(), at=[32.0853, 34.7818])
+    assert [g[0] for g in got] == ["Maps", "Waze"], got
+
+
+def test_apple_maps_and_here_can_be_chosen():
+    """#26 asked for Apple Maps, #27 for HERE WeGo - and supplied the URL its own
+    user had already worked out, `share.here.com/r/lat,lon`."""
+    got = _mount("geely-card", _nav_probe(), cfg={"nav": ["apple", "here"]},
+                 at=[32.0853, 34.7818])
+    labels = [g[0] for g in got]
+    hrefs = dict(got)
+    assert labels == ["Apple Maps", "HERE"], got
+    assert hrefs["Apple Maps"] == "https://maps.apple.com/?daddr=32.085300,34.781800"
+    assert hrefs["HERE"] == "https://share.here.com/r/32.085300,34.781800"
+
+
+def test_all_four_at_once_and_in_the_order_asked_for():
+    got = _mount("geely-card", _nav_probe(),
+                 cfg={"nav": ["here", "apple", "waze", "maps"]}, at=[1.5, 2.5])
+    assert [g[0] for g in got] == ["HERE", "Apple Maps", "Waze", "Maps"], got
+
+
+def test_no_travel_mode_is_imposed_unless_it_is_asked_for():
+    """Guessing is wrong both ways: you walk to a car parked round the corner and
+    drive to one left at the airport. The app's own default is the better guess."""
+    plain = dict(_mount("geely-card", _nav_probe(),
+                        cfg={"nav": ["maps", "apple", "here"]}, at=[1.5, 2.5]))
+    assert "travelmode" not in plain["Maps"], plain
+    assert "dirflg" not in plain["Apple Maps"], plain
+    assert "?" not in plain["HERE"].split("/r/")[1], plain
+
+    walk = dict(_mount("geely-card", _nav_probe(),
+                       cfg={"nav": ["maps", "apple", "here"],
+                            "nav_travel": "walking"}, at=[1.5, 2.5]))
+    assert "travelmode=walking" in walk["Maps"], walk
+    assert "dirflg=w" in walk["Apple Maps"], walk
+    assert walk["HERE"].endswith("?m=w"), walk
+
+
+def test_a_travel_mode_cannot_add_parameters_to_the_maps_link():
+    """nav_travel comes from the dashboard's YAML and went into the Google link
+    as typed, so `walking&destination=0,0` was a second destination."""
+    got = dict(_mount("geely-card", _nav_probe(),
+                      cfg={"nav": ["maps"],
+                           "nav_travel": "walking&destination=0,0"},
+                      at=[1.5, 2.5]))
+    assert got["Maps"].endswith(
+        "&travelmode=walking%26destination%3D0%2C0"), got
+
+
+def test_an_unknown_app_name_is_skipped_rather_than_breaking_the_card():
+    got = _mount("geely-card", _nav_probe(),
+                 cfg={"nav": ["maps", "tomtom", "", 7]}, at=[1.5, 2.5])
+    assert [g[0] for g in got] == ["Maps"], got
+
+
+def test_an_empty_list_hides_the_row_entirely():
+    """Someone who does not want the links should be able to say so."""
+    got = _mount("geely-card", """{
+        links: el.shadowRoot.querySelectorAll("a.nav").length,
+        heading: [...el.shadowRoot.querySelectorAll(".csub")]
+                   .some((n) => /Navigate/.test(n.textContent)),
+    }""", cfg={"nav": []}, at=[1.5, 2.5])
+    assert got == {"links": 0, "heading": False}, got
+
+
+def test_the_driving_lock_can_be_switched_off_when_a_flag_sticks():
+    """The failure mode is total - every control on every card, with no way back -
+    and this integration already knows the engine flag can stick: the poller
+    carries a guard for "a stuck flag, a driver sitting in the car with the
+    ignition on for an hour". So there is a way out."""
+    probe = """{
+        banner: !!el.shadowRoot.querySelector(".driving"),
+        live: [...el.shadowRoot.querySelectorAll("[data-act]")]
+                .filter((b) => !b.hasAttribute("disabled")).length,
+        status: (el.shadowRoot.querySelector(".status") || {}).textContent || "",
+    }"""
+    locked = _mount("geely-card", probe, speed="0", engine="Running")
+    assert locked["banner"] is True and locked["live"] == 1, locked
+
+    freed = _mount("geely-card", probe, cfg={"driving_lock": False},
+                   speed="0", engine="Running")
+    assert freed["banner"] is False, freed
+    assert freed["live"] > 1, freed
+    # And the line goes back to describing the car rather than the lock.
+    assert "Driving" not in freed["status"], freed
+
+
+# ------------------------------------- the wait must not make the card jump
+
+def test_a_command_does_not_rebuild_the_card():
+    """The gate used to be applied by re-rendering, which replaces the whole
+    shadow root - the car drawing included. One press cost two full renders and
+    the card visibly jumped. Toggling attributes in place costs none."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({});
+        let renders = 0;
+        const orig = el._render.bind(el);
+        el._render = () => { renders += 1; return orig(); };
+        const disabled = () => [...el.shadowRoot.querySelectorAll("[data-act]")]
+            .filter((b) => b.hasAttribute("disabled")).length;
+        el._onAction("find");
+        const held = disabled();
+        setTimeout(() => done({ renders, held, freed: disabled() }), 4200);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    assert got["renders"] == 0, f"the card rebuilt itself {got['renders']} times"
+    assert got["held"] > 0, got
+    assert got["freed"] == 0, "the controls never came back"
+
+
+def test_the_stepper_never_shows_a_number_going_backwards():
+    """Clearing the pending value when the command fired made the display fall
+    back to the entity's old target for the length of the round trip - so the
+    number the user had just dialled in jumped backwards, then forwards again."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        el.hass = hass;
+        let renders = 0;
+        const orig = el._render.bind(el);
+        el._render = () => { renders += 1; return orig(); };
+        const seen = [];
+        const watch = setInterval(() => {
+            const t = el.shadowRoot.querySelector(".tval");
+            if (t) { const v = t.textContent.trim();
+                     if (seen[seen.length - 1] !== v) seen.push(v); }
+        }, 40);
+        el._onAction("tempup"); el._onAction("tempup"); el._onAction("tempup");
+        setTimeout(() => {
+            clearInterval(watch);
+            done({ seen, renders,
+                   sent: hass.serviceCalls.map((c) => c[2].temperature) });
+        }, 2600);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    numbers = [float(v.replace("\u00b0", "")) for v in got["seen"]]
+    assert numbers == sorted(numbers), f"the number went backwards: {got['seen']}"
+    assert numbers[-1] == 23.5, got
+    assert got["sent"] == [23.5], got
+    assert got["renders"] == 0, f"three taps rebuilt the card {got['renders']} times"
+
+
+def test_the_pending_number_is_released_once_the_car_reports_it():
+    """Otherwise the card would keep preferring a value that is no longer
+    pending, and a later change made elsewhere would not show."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0 });
+        el.hass = window.mkHass({});
+        el._onAction("tempup");
+        setTimeout(() => {
+            const before = el._pendingTemp;
+            const hass = window.mkHass({});
+            hass.states["climate.car_climate"].attributes.temperature = 22.5;
+            el.hass = hass;
+            done({ before, after: el._pendingTemp,
+                   shown: el.shadowRoot.querySelector(".tval").textContent.trim() });
+        }, 1500);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    assert got["before"] == 22.5 and got["after"] is None, got
+    assert got["shown"] == "22.5\u00b0", got
+
+
+def test_a_refused_temperature_does_not_stay_on_screen():
+    """A number the car rejected must not sit there looking accepted."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 0.05 });
+        const hass = window.mkHass({});
+        hass.callService = () => Promise.reject({ message: "no" });
+        el.hass = hass;
+        addEventListener("unhandledrejection", (e) => e.preventDefault());
+        el._onAction("tempup");
+        setTimeout(() => done({ pending: el._pendingTemp,
+            shown: el.shadowRoot.querySelector(".tval").textContent.trim() }), 1800);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    assert got["pending"] is None, got
+    assert got["shown"] == "22\u00b0", got
+
+
+def test_a_temperature_never_sent_does_not_stay_on_screen():
+    """Temp +, then another button before the tapping settled: that command
+    held the controls, the settled temperature was dropped without a word, and
+    the new number stayed on screen as if the car had been told (#117). The
+    temperature is still not sent - sent later it would get in the way of
+    whatever was pressed after it - but the number goes back to the car's."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 1.5 });
+        const hass = window.mkHass({});
+        el.hass = hass;
+        const shown = () => el.shadowRoot.querySelector(".tval").textContent.trim();
+        const seen = {};
+        el._onAction("tempup");
+        setTimeout(() => el._onAction("find"), 300);
+        // The settle wait ends at 1.1 s, inside find's hold, which ends at 1.8 s.
+        setTimeout(() => { seen.settling = shown(); }, 700);
+        setTimeout(() => { seen.settled = shown(); seen.pending = el._pendingTemp; }, 1500);
+        setTimeout(() => done({ ...seen, after: shown(),
+            sent: hass.serviceCalls.map((c) => c[0] + "." + c[1]) }), 2600);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    assert got["sent"] == ["button.press"], got
+    assert got["settling"] == "22.5\u00b0", got
+    assert got["settled"] == "22\u00b0" and got["pending"] is None, got
+    assert got["after"] == "22\u00b0", got
+
+
+def test_a_temperature_whose_retry_was_dropped_does_not_stay_on_screen():
+    """The other way a temperature is never delivered: the car refuses it as
+    busy, and the quiet retry comes due while another command holds the
+    controls. That retry is dropped too, and the number must not stay."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 1.5 });
+        const hass = window.mkHass({});
+        const calls = [];
+        hass.callService = (d, s) => {
+            calls.push(d + "." + s);
+            return d === "climate" ? Promise.reject({ message:
+                "The last request has not yet been executed, please send the command later!" })
+                : Promise.resolve();
+        };
+        el.hass = hass;
+        el._onAction("tempup");
+        // Refused at 1.1 s, so its retry is due at 4.1 s; find at 3.4 s holds
+        // the controls until 4.9 s.
+        setTimeout(() => el._onAction("find"), 3400);
+        setTimeout(() => done({ calls, pending: el._pendingTemp,
+            shown: el.shadowRoot.querySelector(".tval").textContent.trim() }), 5300);
+    })"""
+    got = _evaluate(script, timeout=15000)
+    assert got["calls"] == ["climate.set_temperature", "button.press"], got
+    assert got["pending"] is None and got["shown"] == "22\u00b0", got
+
+
+def test_a_dropped_retry_does_not_take_a_newer_dial_off_the_screen():
+    """The stepper tapped again while an earlier temperature waits for its
+    retry: the newer number goes out and is accepted, and the old retry, due
+    under that command's hold, is dropped. That drop is the old dial's, and
+    must not wipe the number the car has just been sent."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 1.5 });
+        const hass = window.mkHass({});
+        const calls = [];
+        hass.callService = (d, s, data) => {
+            calls.push(d + "." + s + " " + data.temperature);
+            return calls.length === 1 ? Promise.reject({ message:
+                "The last request has not yet been executed, please send the command later!" })
+                : Promise.resolve();
+        };
+        el.hass = hass;
+        el._onAction("tempup");
+        // 22.5 is refused at 1.1 s, so its retry is due at 4.1 s. A second tap
+        // at 2.4 s settles at 3.5 s: 23 goes out and holds the controls until
+        // 5.0 s, where the old retry finds them.
+        setTimeout(() => el._onAction("tempup"), 2400);
+        setTimeout(() => done({ calls, pending: el._pendingTemp,
+            shown: el.shadowRoot.querySelector(".tval").textContent.trim() }), 4700);
+    })"""
+    got = _evaluate(script, timeout=15000)
+    assert got["calls"] == ["climate.set_temperature 22.5", "climate.set_temperature 23"], got
+    assert got["pending"] == 23 and got["shown"] == "23\u00b0", got
+
+
+def test_switching_the_climate_off_cancels_a_temperature_dialled_just_before():
+    """A temperature goes to the car as a start. With no wait between
+    commands (`cooldown: 0`) the settled temperature followed a climate-off
+    pressed after the dial and switched the climate back on; with the wait it
+    was dropped, and its number stayed on screen. Either way the dial is now
+    given up at the press and the number goes back. Switching the climate ON
+    contradicts nothing and keeps the dial: on, then the temperature."""
+    script = """() => new Promise((done) => {
+        const drive = (cooldown, climate) => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({ cooldown });
+            const hass = window.mkHass({ climate });
+            el.hass = hass;
+            const shown = () => el.shadowRoot.querySelector(".tval").textContent.trim();
+            const seen = {};
+            el._onAction("tempup");
+            setTimeout(() => { seen.dialled = shown(); el._onAction("climate"); seen.pressed = shown(); }, 300);
+            return () => ({ ...seen, pending: el._pendingTemp,
+                sent: hass.serviceCalls.map((c) => c[0] + "." + c[1]) });
+        };
+        const held = drive(1.5, "heat_cool"), free = drive(0, "heat_cool"), on = drive(0, "off");
+        // Past the settle wait, which ends at 1.1 s.
+        setTimeout(() => done({ held: held(), free: free(), on: on() }), 1900);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    want = {"dialled": "22.5\u00b0", "pressed": "22\u00b0", "pending": None,
+            "sent": ["climate.turn_off"]}
+    assert got["held"] == want, got
+    assert got["free"] == want, got
+    assert got["on"] == {"dialled": "22.5\u00b0", "pressed": "22.5\u00b0", "pending": 22.5,
+                         "sent": ["climate.turn_on", "climate.set_temperature"]}, got
+
+
+def test_a_rapid_preset_replaces_a_temperature_dialled_just_before():
+    """A rapid preset carries its own temperature, and ending one is the
+    climate's off. Tapped after a dial, either is what the car is left with:
+    the dialled temperature does not follow it as a plain start, which with
+    no wait between commands it did."""
+    script = """() => new Promise((done) => {
+        const drive = (preset) => {
+            const el = document.createElement("geely-card");
+            document.body.appendChild(el);
+            el.setConfig({ cooldown: 0 });
+            const hass = window.mkHass({ climate: "heat_cool" });
+            hass.states["climate.car_climate"].attributes.preset_mode = preset;
+            el.hass = hass;
+            el._onAction("tempup");
+            setTimeout(() => el._onAction("rapidheat"), 300);
+            return () => ({ pending: el._pendingTemp,
+                sent: hass.serviceCalls.map((c) => c[0] + "." + c[1]) });
+        };
+        const starting = drive("none"), ending = drive("Rapid Warming");
+        setTimeout(() => done({ starting: starting(), ending: ending() }), 1900);
+    })"""
+    got = _evaluate(script, timeout=12000)
+    assert got["starting"] == {"pending": None, "sent": ["climate.set_preset_mode"]}, got
+    assert got["ending"] == {"pending": None, "sent": ["climate.turn_off"]}, got
+
+
+# A stepper whose first temperature the car refuses as busy: its quiet second
+# try is due two waits later, at 4.1 s with `cooldown: 1.5`. `steps` are the
+# taps made in the meantime.
+_BUSY_TEMPERATURE = """
+    const BUSY = "The last request has not yet been executed, please send the command later!";
+    const drive = (climate, steps) => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ cooldown: 1.5 });
+        const hass = window.mkHass({ climate });
+        const sent = [];
+        let temperatures = 0;
+        hass.callService = (d, s, data) => {
+            sent.push(s === "set_temperature" ? data.temperature : s);
+            if (s !== "set_temperature" || ++temperatures > 1) return Promise.resolve();
+            return new Promise((_, refuse) => setTimeout(() => refuse({ message: BUSY }), 0));
+        };
+        el.hass = hass;
+        el._onAction("tempup");
+        for (const [ms, key] of steps) setTimeout(() => el._onAction(key), ms);
+        // The climate entity comes to show `temperature`, as it does once a
+        // command carrying it has been accepted - from wherever it was sent.
+        const reach = (temperature) => {
+            const id = "climate.car_climate", was = hass.states[id];
+            el.hass = Object.assign({}, hass, { states: Object.assign({}, hass.states, {
+                [id]: Object.assign({}, was, {
+                    attributes: Object.assign({}, was.attributes, { temperature }) }) }) });
+        };
+        return { sent, reach,
+                 shown: () => el.shadowRoot.querySelector(".tval").textContent.trim() };
+    };
+"""
+
+
+def test_a_temperature_waiting_for_its_second_try_is_given_up_with_the_climate():
+    """A temperature refused as busy is tried once more, two waits later. The
+    climate switched off in between, or a rapid preset tapped, used to be
+    followed by that try - a start: the climate came back on seconds after it
+    was switched off, and a plain temperature went over the preset's. Those
+    taps now give the try up. Left alone, or with the climate switched ON in
+    between, it goes out as before."""
+    script = "() => new Promise((done) => {" + _BUSY_TEMPERATURE + """
+        const off = drive("heat_cool", [[1500, "climate"]]);
+        const rapid = drive("heat_cool", [[1500, "rapidcool"]]);
+        const alone = drive("heat_cool", []);
+        const on = drive("off", [[1500, "climate"]]);
+        // Past 4.1 s, when the second try is due.
+        setTimeout(() => done({ off: off.sent, rapid: rapid.sent, alone: alone.sent,
+            on: on.sent, shown: [off.shown(), rapid.shown(), alone.shown()] }), 4800);
+    })"""
+    got = _evaluate(script, timeout=15000)
+    assert got["off"] == [22.5, "turn_off"], got
+    assert got["rapid"] == [22.5, "set_preset_mode"], got
+    assert got["alone"] == [22.5, 22.5], got
+    assert got["on"] == [22.5, "turn_on", 22.5], got
+    assert got["shown"] == ["22°", "22°", "22.5°"], got
+
+
+def test_a_second_try_does_not_follow_a_newer_dial_already_sent():
+    """The same second try, with the stepper tapped again while it waits. A
+    newer dial that has already gone out sent its own number; the older one
+    used to follow it and leave the car at 22.5 with 23 dialled, or, dialled
+    back to the same number, go out twice. A newer dial still settling when
+    the try comes due is no reason to drop it: dropping it would let the newer
+    one out where the try's hold stopped it, and that hold may be what keeps
+    another command's own retry from being dropped."""
+    script = "() => new Promise((done) => {" + _BUSY_TEMPERATURE + """
+        const early = drive("heat_cool", [[1300, "tempup"]]);
+        const same = drive("heat_cool", [[1300, "tempup"], [1500, "tempdown"]]);
+        // Settles at 4.6 s, after the try at 4.1 s: as before, the try goes
+        // out and its hold drops the newer number, which leaves the screen.
+        const late = drive("heat_cool", [[3500, "tempup"]]);
+        setTimeout(() => done({ early: early.sent, same: same.sent, late: late.sent,
+            shown: [early.shown(), same.shown(), late.shown()] }), 5300);
+    })"""
+    got = _evaluate(script, timeout=15000)
+    assert got["early"] == [22.5, 23], got
+    assert got["same"] == [22.5, 22.5], got
+    assert got["late"] == [22.5, 22.5], got
+    assert got["shown"] == ["23°", "22.5°", "22°"], got
+
+
+def test_a_second_try_that_is_the_only_start_still_goes_out():
+    """The climate entity keeps its target while the climate is off. Dialled
+    up and back down to it, the number on screen is that target, and the next
+    Home Assistant update clears the dial. The send refused as busy was the
+    only start, and its second try must still go out."""
+    script = "() => new Promise((done) => {" + _BUSY_TEMPERATURE + """
+        // 22.5 then 22 again: settles at 1.4 s, refused, tried again at 4.4 s.
+        const card = drive("off", [[300, "tempdown"]]);
+        setTimeout(() => card.reach(22), 1850);
+        setTimeout(() => done({ sent: card.sent }), 5200);
+    })"""
+    got = _evaluate(script, timeout=15000)
+    assert got == {"sent": [22, 22]}, got
+
+
+def test_refresh_is_held_by_the_wait_though_not_by_the_driving_lock():
+    """It locks, opens and starts nothing, so a moving car may still be polled
+    - but the wait blocks every command including that one, and a button that
+    looks live while being silently dropped is worse than one that looks
+    held."""
+    probe = """(() => {
+        const b = el.shadowRoot.querySelector('[data-act="refresh"]');
+        return b ? !b.hasAttribute("disabled") : null;
+    })()"""
+    assert _mount("geely-card", probe, speed="63", engine="Running") is True
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({});
+        el._onAction("find");
+        const b = el.shadowRoot.querySelector('[data-act="refresh"]');
+        return !b.hasAttribute("disabled");
+    }"""
+    assert _evaluate(script) is False, "refresh stayed live during the wait"
+
+
+def test_the_trunk_button_says_it_only_unlocks():
+    """The button reads BOOT or TRUNK beside a tailgate icon, so anyone would
+    expect it to open one. It releases the latch and the gate still has to be
+    lifted - four owners across three trims have confirmed the official app does
+    the same - so the control itself has to say so, not only the README. On an
+    Australian EX2 on Geely EM a pull by hand did not open the gate after the
+    press and the button on the tailgate did (#135), so every language suggests
+    that button when the gate does not lift."""
+    probe = """(() => {
+        const b = el.shadowRoot.querySelector('[data-act="trunk"]');
+        return b ? { label: b.textContent.trim(), title: b.getAttribute("title") } : null;
+    })()"""
+    for tag, word in (("geely-card", "trunk"), ("geely-card-top", "trunk"),
+                      ("geely-card-compact", "trunk"), ("geely-card-strip", "trunk")):
+        got = _mount(tag, probe, country="US")
+        assert got is not None, tag
+        assert got["label"] == "Trunk", (tag, got)
+        t = got["title"].lower()
+        assert "does not open" in t and "electrically" in t, (tag, got["title"])
+        assert "by hand" in t and "re-locks" in t, (tag, got["title"])
+        # The button gets its own last sentence, after the re-lock window and
+        # not inside it: nothing shows the unlock is what lets it open the gate.
+        assert t.endswith(
+            "re-locks itself. if it does not lift, try the button on the trunk."), (tag, got["title"])
+    for lang, ending in (("th", "ล็อกกลับเอง ถ้ายกไม่ขึ้น ลองกดปุ่มบนท้ายรถ"),
+                         ("it", "da solo. Se non si solleva, prova a premere il pulsante sul bagagliaio."),
+                         ("bg", "отново. Ако не се повдига, опитайте с бутона на багажника.")):
+        got = _mount_lang("geely-card", probe, lang)
+        assert got is not None, lang
+        assert got["title"].endswith(ending), (lang, got["title"])
+    # And it follows the local word, so an Australian owner is not told about a
+    # trunk their car does not have.
+    got = _mount("geely-card", probe, country="AU")
+    assert got["label"] == "Boot", got
+    assert "boot latch" in got["title"].lower(), got["title"]
+    assert "trunk" not in got["title"].lower(), got["title"]
+
+
+def test_the_card_works_when_loaded_as_a_module():
+    """Home Assistant registers it as `res_type: module`, and every other test
+    here loads it as a classic script. Under module semantics top-level `this` is
+    undefined and `document.currentScript` is null, so this is a genuinely
+    different execution - and the failure mode is total: no element defined, every
+    card gone from the picker, "Configuration error" on the dashboard."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        skip("playwright not installed")
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.launch(headless=True)
+    except Exception as e:
+        pw.stop()
+        skip(f"chromium unavailable: {str(e)[:60]}")
+    try:
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        _load_as_module(page)
+        page.wait_for_function(
+            "() => !!customElements.get('geely-card')", timeout=4000)
+        got = page.evaluate("""(tags) => ({
+            missing: tags.filter((n) => !customElements.get(n)),
+            picker: (window.customCards || []).map((c) => c.type),
+        })""", list(CARD_TAGS) + ["geely-card-status"])
+        assert not errors, f"the module threw: {errors}"
+        assert got["missing"] == [], f"never defined as a module: {got['missing']}"
+        for tag in CARD_TAGS:
+            assert tag in got["picker"], (tag, got["picker"])
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_a_module_load_still_finds_its_own_version():
+    """The version banner reads it off the script tag's `src`, because
+    `import.meta` is a syntax error in a classic script and
+    `document.currentScript` is null in a module. Injected without a src there is
+    nothing to read, and the honest answer is "?" rather than a crash."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        skip("playwright not installed")
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.launch(headless=True)
+    except Exception as e:
+        pw.stop()
+        skip(f"chromium unavailable: {str(e)[:60]}")
+    try:
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        _load_as_module(page)
+        page.wait_for_function("() => !!customElements.get('geely-card-status')",
+                               timeout=4000)
+        line = page.evaluate("""() => {
+            const el = document.createElement("geely-card-status");
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = {};
+            return el.textContent.trim();
+        }""")
+        assert not errors, errors
+        assert "Geely card status" in line, line
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_a_malformed_version_in_the_script_url_does_not_stop_the_file():
+    """The banner decodes `?v=` off the script tag. A resource URL written by
+    hand - the YAML-mode fallback cards.py asks for - can carry a bad escape,
+    and decodeURIComponent threw at module level, before any card was
+    defined: every dashboard said "Custom element not found"."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        skip("playwright not installed")
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.launch(headless=True)
+    except Exception as e:
+        pw.stop()
+        skip(f"chromium unavailable: {str(e)[:60]}")
+    try:
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        # A tag the version lookup finds, with an escape that cannot decode;
+        # type=text/plain keeps the browser from fetching it.
+        page.set_content(
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<script type='text/plain' "
+            "src='https://example.invalid/geely-card.js?v=%E0%'></script>"
+            "</head><body></body></html>")
+        page.add_script_tag(content=_HASS_FACTORY)
+        page.add_script_tag(content=_source(CARD))
+        page.wait_for_function("() => !!customElements.get('geely-card')",
+                               timeout=4000)
+        assert not errors, errors
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def _rgb(value):
+    """Chromium reports a resolved color-mix() as `color(srgb f f f)` rather than
+    `rgb(r, g, b)`, so accept both and return 0-255 triples either way."""
+    import re
+    inner = value[value.index("(") + 1:value.rindex(")")].strip()
+    if inner.startswith("srgb"):
+        parts = inner.split()[1:4]
+        return [round(float(x) * 255) for x in parts]
+    parts = re.split(r"[,\s/]+", inner)[:3]
+    return [round(float(x)) for x in parts]
+
+
+def test_an_active_control_is_filled_not_merely_outlined():
+    """The active state used to be a tinted outline and a coloured icon. On the
+    mini and strip cards the labels are hidden, so an "on" button differed from an
+    off one by a barely-visible edge. A state worth showing is worth showing:
+    assert the fill, the firmer border and the lift, on the computed style rather
+    than on the stylesheet text."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({});   // doors locked -> LOCK is the active one
+        const of = (sel) => {
+            const n = el.shadowRoot.querySelector(sel);
+            const s = getComputedStyle(n);
+            return { bg: s.backgroundColor, border: s.borderTopColor,
+                     shadow: s.boxShadow };
+        };
+        return { on: of('[data-act="lock"]'), off: of('[data-act="find"]') };
+    }"""
+    got = _evaluate(script)
+    transparent = ("rgba(0, 0, 0, 0)", "transparent")
+    assert got["off"]["bg"] in transparent, got["off"]
+    assert got["on"]["bg"] not in transparent, (
+        "an active control still has no fill", got["on"])
+    assert got["on"]["border"] != got["off"]["border"], got
+    assert got["on"]["shadow"] not in ("none", ""), (
+        "the lift that separates it from the card is gone", got["on"])
+
+
+def test_the_active_label_darkens_on_a_light_theme_and_stays_bright_on_a_dark_one():
+    """The label sits on a tinted fill, so a colour picked for a dark theme is
+    washed out on a light one. It is mixed with the theme's OWN text colour rather
+    than branched on a media query - a Home Assistant theme is not tied to the OS
+    colour scheme, so a query would be answering the wrong question."""
+    def label_rgb(text_colour):
+        script = """(textColour) => {
+            const el = document.createElement("geely-card");
+            el.style.setProperty("--primary-text-color", textColour);
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({});
+            const n = el.shadowRoot.querySelector('[data-act="lock"] span');
+            return getComputedStyle(n).color;
+        }"""
+        return _rgb(_evaluate(script, arg=text_colour))
+
+    on_dark = label_rgb("#e8eaed")
+    on_light = label_rgb("#1c1c1e")
+    assert sum(on_light) < sum(on_dark), (
+        "the active label must darken against a light theme", on_dark, on_light)
+    # And it has to stay recognisably the accent, not collapse to plain text.
+    assert on_dark[1] > on_dark[0] and on_dark[1] > on_dark[2], on_dark
+    assert on_light[1] > on_light[0] and on_light[1] > on_light[2], on_light
+
+
+# ------------------------------------ #29, #30: say what the buttons really do
+
+def test_the_rapid_buttons_say_rapid():
+    """They fire the car's own Rapid Warming / Rapid Cooling presets, not a plain
+    "start heating" - and labelled Heat and Cool they read as the latter. An owner
+    said exactly that: "I initially thought heat just turned on heating, not rapid
+    heating" (#29)."""
+    probe = """[...el.shadowRoot.querySelectorAll('[data-act^="rapid"]')]
+                 .map((b) => [b.dataset.act, b.textContent.replace(/\\s+/g, " ").trim(),
+                              b.getAttribute("title")])"""
+    for tag in CARD_TAGS:
+        got = _mount(tag, probe)
+        assert got, tag
+        by = {a: (label, title) for a, label, title in got}
+        assert by["rapidheat"][0] == "Rapid heat", (tag, by)
+        assert by["rapidcool"][0] == "Rapid cool", (tag, by)
+        # And the tooltip says what the preset actually does to the car.
+        assert "maximum" in by["rapidheat"][1] and "seats" in by["rapidheat"][1], by
+        assert "minimum" in by["rapidcool"][1] and "windows" in by["rapidcool"][1], by
+
+
+
+
+
+# ------------------------- #50: which consumption the card is showing
+
+def test_the_consumption_row_says_it_is_the_lifetime_one():
+    """An owner compared this tile with his car's screen and reported the
+    integration as wrong by roughly a factor of two (#50). Both numbers were
+    right: the row is the average since the car was new, and a car screen
+    almost always shows the current trip - a real payload has the two 48%
+    apart in the same poll. An unqualified "Consumption" sitting one row from
+    "Trip meter" reads as trip-scoped, which is the whole confusion."""
+    got = _evaluate(r"""() => {
+        const out = {};
+        for (const tag of ["geely-card", "geely-card-top"]) {
+          const el = document.createElement(tag);
+          document.body.appendChild(el);
+          el.setConfig({});
+          const hass = window.mkHass({});
+          hass.states["sensor.car_average_consumption"] = {
+              entity_id: "sensor.car_average_consumption", state: "29.9",
+              attributes: {unit_of_measurement: "kWh/100km"}};
+          el.hass = hass;
+          const row = [...el.shadowRoot.querySelectorAll(".row")].find(
+              (r) => /29\.9/.test(r.textContent));
+          out[tag] = {text: row.textContent.replace(/\s+/g, " ").trim(),
+                      title: row.getAttribute("title") || ""};
+          el.remove();
+        }
+        return out;
+    }""")
+    for tag, r in got.items():
+        assert "Lifetime" in r["text"], (tag, r)
+        assert r["text"].strip() != "Consumption29.9 kWh/100km", (tag, r)
+        # The tooltip has to name where the other figure lives, or the label
+        # only tells half the story.
+        assert "Trip Consumption" in r["title"], (tag, r)
+
+
+# ------------------- #52: each small card's head row was missing a half
+
+def _head_line(tag, **hass_opts):
+    """The single line of readings in a small card's head row."""
+    return _mount(tag, """(() => {
+        const sel = el.shadowRoot.querySelector(".head .temp, .head .micro");
+        return sel ? sel.textContent.replace(/\\s+/g, " ").trim() : null;
+    })()""", **hass_opts)
+
+
+def test_the_mini_card_shows_the_battery_percentage():
+    """An owner asked for it as "the most important data point for me", and he
+    was right that it was missing: the mini carried the cabin reading and no
+    percentage, while the compact carried the percentage and no cabin reading
+    (#52). No bar is added - that part of the mini's design is untouched."""
+    line = _head_line("geely-card-mini")
+    assert "61%" in line, line
+    assert "21° in" in line, line
+    bars = _mount("geely-card-mini", "el.shadowRoot.querySelectorAll('.bar').length")
+    assert bars == 0, "the mini grew a bar it is not supposed to have"
+
+
+def test_the_compact_card_shows_the_cabin_temperature():
+    line = _head_line("geely-card-compact")
+    assert "61%" in line, line
+    assert "21° in" in line, line
+
+
+def test_a_missing_reading_leaves_no_stray_separator():
+    """Either half can be absent - a car that has not reported a cabin temp,
+    or a percentage that is unknown - and the line must not read "61% ·" with
+    nothing after it."""
+    for tag in ("geely-card-mini", "geely-card-compact"):
+        line = _mount(tag, """(() => {
+            const sel = el.shadowRoot.querySelector(".head .temp, .head .micro");
+            return sel ? sel.textContent.replace(/\\s+/g, " ").trim() : null;
+        })()""", noInteriorTemp=True)
+        assert "·" not in line, (tag, line)
+        assert line.strip().endswith("%"), (tag, line)
+
+
+def test_the_compact_card_watches_what_its_head_row_prints():
+    """The render is skipped when the watched signature is unchanged, so a
+    value drawn but unwatched freezes on screen - the bug that froze the door
+    count and the charging label on these same two cards."""
+    src = _source(os.path.join(PKG, "geely-card.js"))
+    compact = src[src.index("class GeelyCardCompact"):src.index("class GeelyCard extends")]
+    assert '"sensor.interior_temperature"' in compact, (
+        "the compact card prints the cabin temp without watching it")
+
+
+# ------------------------------------------- compact header customisation ---
+
+def test_hide_name_removes_the_title_text():
+    got = _mount("geely-card-compact", """{
+            withName: (el.shadowRoot.querySelector('.title')||{}).textContent
+                       ? el.shadowRoot.querySelector('.title').textContent.trim() : '',
+        }""")
+    assert got["withName"], got  # name present by default
+    got2 = _mount("geely-card-compact", """{
+            title: el.shadowRoot.querySelector('.title').textContent.trim(),
+            dot: !!el.shadowRoot.querySelector('.title .dot'),
+        }""", cfg={"hide_name": True})
+    assert got2["title"] == "", got2       # name gone
+    assert got2["dot"] is False, got2      # status dot removed with the name
+
+
+def test_a_numeric_prefix_still_renders_a_title():
+    """YAML hands over `prefix: 2024` as a number. With no name configured and
+    no device name to fall back on, _title() called .replace on it and the
+    card read "Render failed"."""
+    got = _evaluate("""() => {
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        el.setConfig({ prefix: 2024 });
+        const hass = window.mkHass({});
+        // The same entities under the numeric prefix, and no registry or
+        // device to name the card after.
+        for (const id of Object.keys(hass.states)) {
+          hass.states[id.replace("car_", "2024_")] = hass.states[id];
+        }
+        hass.entities = {}; hass.devices = {};
+        el.hass = hass;
+        const t = el.shadowRoot.querySelector(".title");
+        return { title: t ? t.textContent.trim() : null,
+                 failed: /Render failed/.test(el.shadowRoot.textContent) };
+    }""")
+    assert got["failed"] is False, got
+    assert got["title"] and "2024" in got["title"], got
+
+
+def test_a_seat_select_whose_options_are_not_a_list_does_not_break_the_card():
+    """The tap handler already checked Array.isArray; the renderer did not,
+    so a numeric `options` attribute threw inside the climate panel."""
+    got = _evaluate("""() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        hass.states["select.car_seat_heat_driver"] = {
+          entity_id: "select.car_seat_heat_driver", state: "Off",
+          attributes: { options: 3 } };
+        el.hass = hass;
+        return /Render failed/.test(el.shadowRoot.textContent);
+    }""")
+    assert got is False, "a numeric `options` took the card down"
+
+
+def test_the_driving_line_escapes_the_speed_unit_once():
+    """The unit was escaped inside the substitution and again when the status
+    line was written, so an ampersand in a unit read "&amp;" on screen."""
+    probe = "el.shadowRoot.querySelector('.status').textContent.trim()"
+    for tag in ("geely-card", "geely-card-top"):
+        got = _mount(tag, probe, speed="63", speedUnit="km&h", engine="Running")
+        assert got == "Driving · 63 km&h", (tag, got)
+
+
+def test_battery_size_promotes_the_percentage_above_the_range():
+    got = _mount("geely-card-compact", """{
+            battpct: (el.shadowRoot.querySelector('.battpct')||{}).textContent || null,
+            size: el.shadowRoot.querySelector('.battpct')
+                  ? getComputedStyle(el.shadowRoot.querySelector('.battpct')).fontSize : null,
+            microHasPct: /%/.test(el.shadowRoot.querySelector('.head .micro').textContent),
+        }""", cfg={"battery_size": 28})
+    assert got["battpct"] and "%" in got["battpct"], got
+    assert got["size"] == "28px", got            # size is the configured value
+    assert got["microHasPct"] is False, got      # % moved out of the small line
+
+
+def test_no_battery_size_keeps_the_percentage_in_the_small_line():
+    got = _mount("geely-card-compact", """{
+            battpct: !!el.shadowRoot.querySelector('.battpct'),
+            microHasPct: /%/.test(el.shadowRoot.querySelector('.head .micro').textContent),
+        }""")
+    assert got["battpct"] is False, got
+    assert got["microHasPct"] is True, got
+
+
+def test_show_parked_adds_a_parked_chip_beside_locked():
+    got = _mount("geely-card-compact", """
+            [...el.shadowRoot.querySelectorAll('.chips .chip')].map(c => c.textContent.trim())
+        """, cfg={"show_parked": True})
+    assert "Parked" in got and "Locked" in got, got
+    # default: no standalone Parked chip while locked
+    got2 = _mount("geely-card-compact", """
+            [...el.shadowRoot.querySelectorAll('.chips .chip')].map(c => c.textContent.trim())
+        """)
+    assert "Parked" not in got2, got2
+
+
+def test_the_battery_headline_carries_the_cabin_temp_beside_the_percent():
+    got = _mount("geely-card-compact", """
+            (el.shadowRoot.querySelector('.battpct')||{}).textContent || ''
+        """, cfg={"battery_size": 24})
+    assert "%" in got and "°" in got, got   # e.g. "84% · 21°"
+
+
+def test_battery_bold_can_be_turned_off():
+    bold = _mount("geely-card-compact", """
+            getComputedStyle(el.shadowRoot.querySelector('.battpct')).fontWeight
+        """, cfg={"battery_size": 24})
+    assert str(bold) in ("700", "bold"), bold
+    plain = _mount("geely-card-compact", """
+            getComputedStyle(el.shadowRoot.querySelector('.battpct')).fontWeight
+        """, cfg={"battery_size": 24, "battery_bold": False})
+    assert str(plain) in ("400", "normal"), plain
+
+
+# --------------------------------------------- charge_time_format option ---
+
+_CHARGE_TIME_SCRIPT = r"""(arg) => {
+    const el = document.createElement("geely-card");
+    document.body.appendChild(el);
+    el.setConfig(arg.cfg || {});
+    const hass = window.mkHass({});
+    hass.states["sensor.car_time_to_full_charge"] = {
+        entity_id: "sensor.car_time_to_full_charge", state: arg.mins,
+        attributes: {unit_of_measurement: "min"}};
+    el.hass = hass;
+    const rows = [...el.shadowRoot.querySelectorAll(".row")];
+    const r = rows.find(x => /Time to full/.test(x.textContent));
+    const v = r ? r.querySelector("b").textContent.trim() : null;
+    el.remove();
+    return v;
+}"""
+
+
+def test_charge_time_hours_minutes_format():
+    assert _evaluate(_CHARGE_TIME_SCRIPT,
+                     arg={"mins": "249", "cfg": {"charge_time_format": "hm"}}) == "4h 9m"
+    # under an hour drops the hours part
+    assert _evaluate(_CHARGE_TIME_SCRIPT,
+                     arg={"mins": "45", "cfg": {"charge_time_format": "hm"}}) == "45m"
+
+
+def test_charge_time_defaults_to_minutes():
+    v = _evaluate(_CHARGE_TIME_SCRIPT, arg={"mins": "249", "cfg": {}})
+    assert "249" in v, v   # unchanged from today's minutes reading
+
+
+# ------------------------- #61: seat/wheel heat level as a proportional fill
+
+def test_a_seat_button_fills_in_proportion_to_its_level():
+    """The level - Low/Medium/High - is what a seat button is for, so it now
+    reads as a proportional background fill (#61): full at High, a third and
+    two-thirds at Low/Medium, none at Off. The fraction comes from the option's
+    position, so it fits whatever levels the select offers."""
+    def _lvl(state):
+        return _mount("geely-card", """(() => {
+            const b = el.shadowRoot.querySelector('[data-act="seat_heat_driver"]');
+            return { cls: b.className,
+                     lvl: b.style.getPropertyValue('--lvl').trim() };
+        })()""", seats={"heatDriver": state})
+    # options are Off, Low, Medium, High -> fractions 0, 1/3, 2/3, 1.
+    high = _lvl("High")
+    assert high["lvl"] == "1", high
+    assert "lvl" in high["cls"] and "on" in high["cls"], high
+    low = _lvl("Low")
+    assert abs(float(low["lvl"]) - 1/3) < 1e-6, low
+    off = _lvl("Off")
+    assert off["lvl"] in ("0", ""), off
+    assert "lvl" not in off["cls"], "an off seat must not carry the fill class"
+
+
+# --------------------------------- user-supplied car image + tap to expand ---
+
+def test_a_car_image_replaces_the_drawing_and_keeps_the_state_overlay():
+    """With car_image set, the card shows the owner's photo instead of the
+    drawn SVG - but the live state has to survive, so the lamp/marker overlay
+    is drawn on top."""
+    got = _mount("geely-card", """{
+            hasImg: !!el.shadowRoot.querySelector('.photo img'),
+            src: (el.shadowRoot.querySelector('.photo img') || {}).getAttribute
+                 ? el.shadowRoot.querySelector('.photo img').getAttribute('src') : null,
+            overlay: !!el.shadowRoot.querySelector('.photo .lamps'),
+            noSvgCar: !el.shadowRoot.querySelector('svg.car'),
+        }""", cfg={"car_image": "/local/geely/mycar.webp"})
+    assert got["hasImg"] is True, got
+    assert got["src"] == "/local/geely/mycar.webp", got
+    assert got["overlay"] is True, got
+    assert got["noSvgCar"] is True, got
+
+
+def test_without_a_car_image_the_drawn_car_is_kept():
+    got = _mount("geely-card", """{
+            svgCar: !!el.shadowRoot.querySelector('svg.car'),
+            noPhoto: !el.shadowRoot.querySelector('.photo'),
+        }""")
+    assert got["svgCar"] is True, got
+    assert got["noPhoto"] is True, got
+
+
+# Issue #85: a car photo has to carry the same live state as the drawing.
+# A 760x300 transparent SVG: the photo box then has the drawing's proportions,
+# and nothing has to be fetched.
+_PHOTO = ("data:image/svg+xml," +
+          "%3Csvg xmlns='http://www.w3.org/2000/svg' width='760' height='300'%3E%3C/svg%3E")
+
+_PHOTO_SCRIPT = r"""async (arg) => {
+    const el = document.createElement("geely-card");
+    el.style.display = "block"; el.style.width = "470px";
+    document.body.appendChild(el);
+    el.setConfig(arg.cfg);
+    const hass = window.mkHass({});
+    const put = (id, state, attrs = {}) =>
+        { hass.states[id] = { entity_id: id, state, attributes: attrs }; };
+    if (arg.charging) put("sensor.car_charger_connection", "Charging");
+    if (arg.brake) put("binary_sensor.car_park_brake_engaged", arg.brake);
+    el.hass = hass;
+    const r = el.shadowRoot, cs = (n) => n ? getComputedStyle(n) : null;
+    const q = (s) => r.querySelector(s);
+    // The photo box takes its height from the image, so measure after it loads.
+    const pimg = q(".photo img");
+    if (pimg) await pimg.decode().catch(() => {});
+    const out = {};
+    if (q("svg.car")) {
+        out.dotAnim = cs(q(".car .portdot")).animationName;
+        out.glow = cs(q(".car .glow")).fill;
+    }
+    if (q(".photo")) {
+        const port = q(".photo .lamp.port");
+        out.portAnim = cs(port).animationName;
+        out.portOpacity = cs(port).opacity;
+        const sh = q(".photo .ground.shadow"), gl = q(".photo .ground.glow");
+        out.shadow = sh ? cs(sh).backgroundColor : null;
+        out.glowBg = gl ? cs(gl).backgroundColor : null;
+        // The ground must sit behind the car, not over it.
+        const img = q(".photo img"), b = img.getBoundingClientRect();
+        const hit = r.elementFromPoint(b.left + b.width / 2, b.bottom - 2);
+        out.onTopAtTyres = hit ? hit.tagName + "." + (hit.className || "") : null;
+        out.imgHeight = b.height;
+        // Lamps carry their key as a class; the amber markers do not, and are
+        // emitted in CAR_PHOTO's order: hood, front, rear, trunk.
+        out.spots = Object.fromEntries([...r.querySelectorAll(".photo .lamp")]
+            .map((n) => [n.className.replace(/\b(lamp|on)\b/g, "").trim(), n.style.left]));
+        ["hood", "front", "rear", "trunk"].forEach((k, i) => {
+            const n = r.querySelectorAll(".photo .pind")[i];
+            if (n) out.spots[k] = n.style.left;
+        });
+    }
+    el.remove();
+    return out;
+}"""
+
+
+def _photo(cfg=None, **state):
+    return _evaluate(_PHOTO_SCRIPT,
+                       arg={"cfg": {"car_image": _PHOTO, **(cfg or {})}, **state})
+
+
+def _drawn(**state):
+    return _evaluate(_PHOTO_SCRIPT, arg={"cfg": {}, **state})
+
+
+def test_a_car_photo_lights_the_charge_port_as_steadily_as_the_drawing():
+    """#85: the drawn port dot is a steady light while charging; the photo's
+    throbbed on a 1.9 s loop, so the same car read differently by card art.
+    Asserted against the drawing in the same test, so it is parity and not a
+    pinned value."""
+    drawn, photo = _drawn(charging=True), _photo(charging=True)
+    assert drawn["dotAnim"] == "none", drawn
+    assert photo["portAnim"] == drawn["dotAnim"], (photo, drawn)
+    assert photo["portOpacity"] == "1", photo
+
+
+def test_a_car_photo_keeps_the_drawings_ground_shadow_and_charge_glow():
+    """#85: the drawing stands on a shadow that turns the accent colour while
+    charging; the photo had neither. Both now sit behind the image - the
+    element at the tyre line is still the photo, not the shadow."""
+    idle, charging = _photo(), _photo(charging=True)
+    assert idle["shadow"] not in (None, "rgba(0, 0, 0, 0)"), idle
+    assert idle["glowBg"] == "rgba(0, 0, 0, 0)", idle
+    assert charging["glowBg"] not in (None, "rgba(0, 0, 0, 0)"), charging
+    assert charging["glowBg"] != idle["glowBg"], (charging, idle)
+    assert (charging["onTopAtTyres"] or "").startswith("IMG"), charging
+    # and the drawing itself is unchanged: glow transparent idle, lit charging
+    assert _drawn()["glow"] == "rgba(0, 0, 0, 0)"
+    assert _drawn(charging=True)["glow"] != "rgba(0, 0, 0, 0)"
+
+
+def test_a_right_facing_car_photo_mirrors_the_default_lamp_spots():
+    """#85: the default spots were measured on a car facing LEFT. On an image
+    facing right - the way the drawing faces - the park-brake ember of the
+    tail lamp landed on the headlights and bonnet. `car_image_facing: right`
+    mirrors the defaults; spots the owner measured on their own image are
+    theirs, and are not mirrored."""
+    left = _photo(brake="on")["spots"]
+    assert left["taillight"] == "94.3%" and left["headlight"] == "8.5%", left
+    right = _photo({"car_image_facing": "right"}, brake="on")["spots"]
+    assert right["taillight"] == "5.7%", right
+    assert right["headlight"] == "91.5%", right
+    assert right["port"] == "13.8%", right
+    assert right["hood"] == "85%" and right["trunk"] == "9%", right
+    own = _photo({"car_image_facing": "right",
+                  "car_image_hotspots": {"taillight": [7, 40]}})["spots"]
+    assert own["taillight"] == "7%", own
+
+
+def test_a_malformed_hotspot_falls_back_instead_of_breaking_the_card():
+    """`car_image_hotspots` went straight into a style attribute: a string
+    ended the attribute and started markup, and a null threw, so the whole
+    card read "Render failed". Anything that is not a pair of numbers falls
+    back to the measured default."""
+    got = _photo({"car_image_hotspots": {
+        "taillight": ['1" onmouseover="x', 40], "hood": None, "port": 7, "front": [None, 37]}},
+        brake="on")
+    spots = got["spots"]
+    assert spots["taillight"] == "94.3%", spots
+    assert spots["hood"] == "15%", spots
+    assert spots["port"] == "86.2%", spots
+    assert spots["front"] == "50%", spots
+
+
+def test_the_photo_only_states_are_watched_when_a_photo_is_shown():
+    """_carBody reads the plug and the park brake for the photo overlay; a
+    state the card draws but does not watch freezes on screen, because the
+    render is skipped while the signature is unchanged. The car's own cable
+    flag, Plugged In (reported), is watched only with a photo (#129). The park
+    brake is watched by every card, since the driving lock reads it too (#72)."""
+    got = _evaluate(r"""() => {
+        const out = {};
+        for (const [tag, cfg] of [["geely-card", {car_image: "x.webp"}],
+                                  ["geely-card-compact", {car_image: "x.webp"}],
+                                  ["geely-card", {}]]) {
+            for (const name of ["plugged_in_reported", "park_brake_engaged"]) {
+                const el = document.createElement(tag);
+                document.body.appendChild(el);
+                el.setConfig(cfg);
+                const hass = window.mkHass({});
+                const eid = `binary_sensor.car_${name}`;
+                hass.states[eid] = { entity_id: eid, state: "on", attributes: {} };
+                el.hass = hass;
+                const before = el._signature(hass);
+                hass.states[eid].state = "off";
+                out[`${tag}${cfg.car_image ? "+photo" : ""}:${name}`] =
+                    before !== el._signature(hass);
+                el.remove();
+            }
+        }
+        return out;
+    }""")
+    assert got == {"geely-card+photo:plugged_in_reported": True,
+                   "geely-card+photo:park_brake_engaged": True,
+                   "geely-card-compact+photo:plugged_in_reported": True,
+                   "geely-card-compact+photo:park_brake_engaged": True,
+                   # a drawn card keeps its signature for the plug flag
+                   "geely-card:plugged_in_reported": False,
+                   "geely-card:park_brake_engaged": True}, got
+
+
+def test_a_car_photo_glows_its_port_by_the_cars_own_cable_flag():
+    """The photo overlay read a plug entity no version creates any more. On an
+    E2 whose wallbox a relay switches off, Charger Plug reads unplugged with
+    the cable in while Plugged In (reported) says plugged (#129): the port
+    glows by either, and a change of the flag alone redraws the photo."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ car_image: "x.webp" });
+        const put = (suffix, state) => {
+            const h = window.mkHass({});
+            const id = `binary_sensor.car_${suffix}`;
+            h.states[id] = { entity_id: id, state, attributes: {} };
+            return h;
+        };
+        const cls = () => el.shadowRoot.querySelector(".photo").className.split(/\s+/);
+        el.hass = put("plugged_in_reported", "off");
+        const off = cls();
+        el.hass = put("plugged_in_reported", "on");
+        const on = cls();
+        el.hass = put("charger_plug", "on");
+        const byPlug = cls();
+        el.remove();
+        return { off, on, byPlug };
+    }""")
+    assert "plugged" not in got["off"], got
+    assert "plugged" in got["on"], got
+    assert "plugged" in got["byPlug"], got
+
+
+def test_a_renamed_cable_flag_still_lights_the_photos_port():
+    """A renamed entity is found only through the card's suffix list, as the
+    park brake's had to be (#72); the cable flag was missing from it (#129)."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({ car_image: "x.webp" });
+        const hass = window.mkHass({});
+        const eid = "binary_sensor.my_ex5_plugged_in_reported";
+        hass.states[eid] = { entity_id: eid, state: "on", attributes: {} };
+        hass.entities[eid] = { platform: "geely_connect_ex2", device_id: "d" };
+        el.hass = hass;
+        const out = { resolved: el._eid("binary_sensor", "plugged_in_reported"),
+                      plugged: el.shadowRoot.querySelector(".photo").classList.contains("plugged") };
+        el.remove();
+        return out;
+    }""")
+    assert got == {"resolved": "binary_sensor.my_ex5_plugged_in_reported",
+                   "plugged": True}, got
+
+
+def test_a_tap_on_wheel_heat_or_a_charging_button_shows_without_waiting_for_a_poll():
+    """The full and top cards draw the Wheel heat button and the compact card
+    can draw a Charging button, but none of them watched the switch behind it,
+    so the state written after a tap showed only at the next poll."""
+    got = _evaluate(r"""() => {
+        const out = {};
+        for (const name of ["charging", "Charging"]) {
+            const c = document.createElement("geely-card-compact");
+            document.body.appendChild(c);
+            c.setConfig({ buttons: ["lock", name] });
+            const word = () => c.shadowRoot.querySelector('[data-act="charging_sw"]').textContent.trim();
+            c.hass = window.mkHass({ charging: "off" });
+            const start = word();
+            c.hass = window.mkHass({ charging: "on" });
+            out[`compact:${name}`] = [start, word()];
+            c.remove();
+        }
+        return out;
+    }""")
+    assert got["compact:charging"] == ["Start charging", "Stop charging"], got
+    assert got["compact:Charging"] == ["Start charging", "Stop charging"], got
+
+
+def test_a_change_inside_a_cover_redraws_the_card():
+    """The windows cover stays "open" while a second window opens or one goes
+    further down, so a card that compared its state alone kept drawing the
+    first window and the old percentage until something else changed. The
+    full and compact cards did not watch the cover at all."""
+    got = _evaluate(r"""() => {
+        const mount = (tag) => {
+            const el = document.createElement(tag);
+            document.body.appendChild(el);
+            el.setConfig({});
+            return el;
+        };
+        const top = mount("geely-card-top");
+        top.hass = window.mkHass({ covers: { windows: "open", openWindows: ["driver"] } });
+        top.hass = window.mkHass({ covers: { windows: "open", openWindows: ["driver", "rear_right"] } });
+        const wins = [...top.shadowRoot.querySelectorAll(".cartop .win.open")]
+            .map((w) => w.closest(".door").classList[1]).sort();
+        const full = mount("geely-card");
+        const pct = () => [...full.shadowRoot.querySelectorAll(".cpair span")]
+            .map((s) => s.textContent.trim()).filter((s) => s.startsWith("Windows"));
+        full.hass = window.mkHass({ covers: { windows: "open", windowsPos: 20 } });
+        const before = pct();
+        full.hass = window.mkHass({ covers: { windows: "open", windowsPos: 60 } });
+        const after = pct();
+        const compact = mount("geely-card-compact");
+        const chip = () => {
+            const c = compact.shadowRoot.querySelector('[data-act="windows_menu"]');
+            return c ? c.textContent.trim() : null;
+        };
+        compact.hass = window.mkHass({ covers: { windows: "open", windowsPos: 20 } });
+        const chipBefore = chip();
+        compact.hass = window.mkHass({ covers: { windows: "open", windowsPos: 60 } });
+        const chipAfter = chip();
+        top.remove(); full.remove(); compact.remove();
+        return { wins, before, after, chipBefore, chipAfter };
+    }""")
+    assert got["wins"] == ["fl", "rr"], got
+    assert got["before"] == ["Windows 20%"] and got["after"] == ["Windows 60%"], got
+    assert got["chipBefore"] == "Windows 20%" and got["chipAfter"] == "Windows 60%", got
+
+
+def test_the_summary_card_makes_the_car_a_button_that_opens_the_full_card():
+    """Tapping the car on the compact card opens the full card in a modal
+    appended to document.body (so it centres against the viewport, not a
+    transformed dashboard ancestor)."""
+    got = _mount("geely-card-compact", """(() => {
+            const wrap = el.shadowRoot.querySelector('.carwrap.expandable');
+            if (!wrap) return { wrap: false };
+            wrap.click();
+            const dlg = document.querySelector('dialog.geely-expand');
+            return {
+                wrap: true,
+                role: wrap.getAttribute('role'),
+                dialogInBody: !!dlg && dlg.parentElement === document.body,
+                open: !!dlg && dlg.open,
+                hasFullCard: !!(dlg && dlg.querySelector('geely-card')),
+            };
+        })()""")
+    assert got["wrap"] is True, got
+    assert got["role"] == "button", got
+    assert got["dialogInBody"] is True, got
+    assert got["open"] is True, got
+    assert got["hasFullCard"] is True, got
+
+
+# ----------------------------------- #68/#70: the card speaks the UI language
+
+def _mount_lang(tag, probe, lang, *, cfg=None, **hass_opts):
+    """Mount a card whose fake hass carries a frontend language, so the card's
+    own string table (bundled in the JS - translations/*.json can't reach a
+    Lovelace card, #68) is exercised. `probe` is JS with `el` in scope."""
+    script = f"""() => {{
+        const el = document.createElement({json.dumps(tag)});
+        document.body.appendChild(el);
+        el.setConfig({json.dumps(cfg or {})});
+        const h = window.mkHass({json.dumps(hass_opts)});
+        h.locale = {{ language: {json.dumps(lang)} }};
+        el.hass = h;
+        return ({probe});
+    }}"""
+    return _evaluate(script)
+
+
+def test_the_card_localizes_its_labels_to_the_frontend_language():
+    """A Thai frontend gets Thai buttons, and an unknown language falls back to
+    English - the point of #68, since hass.localize() never reaches a card, so a
+    label can only follow hass.locale.language if the card carries the strings
+    itself. The Lock button label is the probe; the region suffix (th-TH) must
+    resolve the same as the bare language."""
+    lbl = '''el.shadowRoot.querySelector('[data-act="lock"] span').textContent'''
+    en = _mount_lang("geely-card", lbl, "en")
+    th = _mount_lang("geely-card", lbl, "th")
+    th_region = _mount_lang("geely-card", lbl, "th-TH")   # suffix ignored
+    unknown = _mount_lang("geely-card", lbl, "zz")         # -> English
+    assert en == "Lock", en
+    assert th and th != "Lock", ("th did not localize", th)
+    assert not th.isascii(), ("th is not the Thai string", th)
+    assert th_region == th, ("the region suffix was not stripped", th_region, th)
+    assert unknown == "Lock", ("an unknown language did not fall back", unknown)
+
+
+def test_a_missing_translation_key_falls_through_to_the_coded_default():
+    """_t() resolves STR[lang] -> STR.en -> the coded English passed at the call
+    site, so a gap in any dictionary shows the English default rather than a
+    blank label or a raw key name leaking to the user."""
+    got = _mount_lang("geely-card",
+                      '''el._t("no.such.key", "Coded Default")''', "th")
+    assert got == "Coded Default", got
+
+
+def test_every_shipped_language_covers_the_english_key_set():
+    """The fallback hides a gap, which is exactly why a gap needs catching here:
+    a language missing a key renders English inside an otherwise translated
+    card, and nobody who does not read that language will notice. Also pins the
+    `{token}` placeholders, since a translation that drops one silently loses
+    the number it was carrying (`{batt}% - {fuel}% fuel`)."""
+    # The table is a module-scope constant, so this reads the shipped source
+    # rather than the DOM - no browser needed for a structural invariant.
+    import re
+    src = _source(CARD)
+    body = src[src.index("const STR"):]
+    langs = re.findall(r"\n    ([a-z]{2}): \{", body)
+    assert "en" in langs and len(langs) > 1, langs
+
+    def block(lang):
+        start = body.index("\n    %s: {" % lang)
+        i = body.index("{", start)
+        depth = 0
+        for j in range(i, len(body)):
+            if body[j] == "{":
+                depth += 1
+            elif body[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return body[i:j + 1]
+        raise AssertionError("unterminated dictionary for " + lang)
+
+    pair = re.compile(r'"([^"]+)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+    tok = re.compile(r"\{(\w+)\}")
+    dicts = {lang: dict(pair.findall(block(lang))) for lang in langs}
+    english = dicts["en"]
+    assert len(english) > 50, len(english)
+    for lang, table in dicts.items():
+        if lang == "en":
+            continue
+        missing = sorted(set(english) - set(table))
+        assert not missing, f"{lang} is missing {len(missing)} key(s): {missing}"
+        unknown = sorted(set(table) - set(english))
+        assert not unknown, f"{lang} defines keys English does not: {unknown}"
+        for key, text in table.items():
+            assert text.strip(), f"{lang}.{key} is empty"
+            # A translation may DROP a placeholder - Thai needs no {plural} -
+            # but inventing one it never receives renders the braces literally.
+            invented = set(tok.findall(text)) - set(tok.findall(english[key]))
+            assert not invented, (
+                f"{lang}.{key} uses {sorted(invented)}, which the card never "
+                f"substitutes: {text!r}")
+            # {plural} is fed the English letter "s" (or ""), so any language
+            # that does not pluralise by appending an s renders nonsense with
+            # it - the Italian draft read "1 apertur aperte" / "2 aperturs
+            # aperte". Translations phrase around the count instead.
+            assert "plural" not in tok.findall(text), (
+                f"{lang}.{key} uses {{plural}}, which is substituted with the "
+                f"English \"s\" - reword so the string works for any count: "
+                f"{text!r}")
+
+
+# ------------------------------------------ #83: the strip's buttons are yours
+
+_ACTS = "[...el.shadowRoot.querySelectorAll('.actions [data-act]')].map((b) => b.dataset.act)"
+
+
+def test_the_strip_and_mini_draw_their_usual_buttons_by_default():
+    """The option must move nothing for anyone who never sets it. mkHass locks
+    the doors, so the lock slot draws Unlock."""
+    assert _mount("geely-card-strip", _ACTS) == ["unlock", "rapidheat", "rapidcool", "trunk", "find"]
+    assert _mount("geely-card-mini", _ACTS) == ["unlock", "rapidheat", "rapidcool"]
+    # A Charging switch on the car adds nothing until it is asked for.
+    assert _mount("geely-card-strip", _ACTS, charging="on") == [
+        "unlock", "rapidheat", "rapidcool", "trunk", "find"]
+
+
+def test_buttons_picks_the_strips_buttons_in_the_order_given():
+    """Unlock and stop charging are the two presses of a morning (#83); the
+    strip can now be exactly those. Unknown names are skipped, not drawn dead,
+    and an empty list is an empty row."""
+    got = _mount("geely-card-strip", _ACTS, cfg={"buttons": ["charging", "lock"]}, charging="on")
+    assert got == ["charging_sw", "unlock"], got
+    got = _mount("geely-card-strip", _ACTS,
+                 cfg={"buttons": ["find", "bogus", "Lock", "refresh", "climate"]})
+    assert got == ["find", "unlock", "refresh", "climate"], got
+    assert _mount("geely-card-strip", _ACTS, cfg={"buttons": []}) == []
+    # The mini honours it too.
+    got = _mount("geely-card-mini", _ACTS, cfg={"buttons": ["charging", "refresh"]}, charging="off")
+    assert got == ["charging_sw", "refresh"], got
+
+
+def test_the_charging_button_needs_the_switch_and_says_which_way_it_goes():
+    """A car with no start/stop control has no Charging switch (#72) and gets
+    no button for it, rather than one that could only ever fail. Where the
+    switch exists the button reads Stop while charging and Start otherwise,
+    lit while charging."""
+    probe = """(() => {
+        const b = el.shadowRoot.querySelector('[data-act="charging_sw"]');
+        return b ? { label: b.querySelector("span").textContent.trim(),
+                     title: b.getAttribute("title"), on: b.classList.contains("on") } : null;
+    })()"""
+    assert _mount("geely-card-strip", probe, cfg={"buttons": ["charging", "find"]}) is None
+    assert _mount("geely-card-strip", _ACTS, cfg={"buttons": ["charging", "find"]}) == ["find"]
+    on = _mount("geely-card-strip", probe, cfg={"buttons": ["charging"]}, charging="on")
+    assert on == {"label": "Stop charging", "title": "Start / stop charging", "on": True}, on
+    off = _mount("geely-card-strip", probe, cfg={"buttons": ["charging"]}, charging="off")
+    assert off == {"label": "Start charging", "title": "Start / stop charging", "on": False}, off
+    # And it localizes like every other label on the card.
+    th = _mount_lang("geely-card-strip",
+                     """el.shadowRoot.querySelector('[data-act="charging_sw"] span').textContent""",
+                     "th", cfg={"buttons": ["charging"]}, charging="on")
+    assert th and not th.isascii(), th
+
+
+def test_tapping_the_charging_button_toggles_the_charging_switch():
+    script = """() => {
+        const el = document.createElement("geely-card-strip");
+        document.body.appendChild(el);
+        el.setConfig({ buttons: ["charging"], cooldown: 0 });
+        const hass = window.mkHass({ charging: "on" });
+        el.hass = hass;
+        el.shadowRoot.querySelector('[data-act="charging_sw"]').click();
+        return hass.serviceCalls.map((c) => [c[0], c[1], c[2].entity_id]);
+    }"""
+    assert _evaluate(script) == [["switch", "toggle", "switch.car_charging"]]
+
+
+# ------------------------ #87: the compact's buttons too, and a map among them
+
+_NAV_BTNS = """[...el.shadowRoot.querySelectorAll('.actions a.nav')]
+    .map((a) => [a.querySelector("span").textContent.trim(), a.getAttribute("href")])"""
+
+
+def test_the_compact_draws_its_six_buttons_by_default():
+    """The option moves nothing for anyone who never sets it - the separate
+    Lock and Unlock included - and a car with a position gains no map button
+    until one is asked for."""
+    assert _mount("geely-card-compact", _ACTS) == [
+        "lock", "unlock", "rapidheat", "rapidcool", "defrost", "trunk"]
+    assert _mount("geely-card-compact", _NAV_BTNS, at=[32.0853, 34.7818]) == []
+
+
+def test_buttons_picks_the_compacts_buttons_too():
+    """#87 asked for the strip's option on the compact card. In a list, `lock`
+    follows the car there as it does everywhere: mkHass locks the doors, so it
+    draws Unlock. Defrost is skipped on a car without the switch, as charging
+    and climate are, and a name Object happens to own is still unknown."""
+    got = _mount("geely-card-compact", _ACTS,
+                 cfg={"buttons": ["lock", "charging", "defrost", "find"]},
+                 charging="on", defrost="off")
+    assert got == ["unlock", "charging_sw", "defrost", "find"], got
+    got = _mount("geely-card-compact", _ACTS,
+                 cfg={"buttons": ["defrost", "constructor", "lock"]})
+    assert got == ["unlock"], got
+    assert _mount("geely-card-compact", _ACTS, cfg={"buttons": []}) == []
+
+
+# ------------------------------------ #135: Frunk, on a car that has one
+
+_WITH_FRUNK = _ALL_ACTIONS[:6] + ["frunk"] + _ALL_ACTIONS[6:]
+
+
+def test_the_frunk_button_follows_the_trunk_only_on_a_car_that_has_one():
+    """Asked for on #135: an EX2 whose frunk opens from Home Assistant had its
+    Unlock Frunk button in a card of its own under this one. The full and top
+    cards draw Frunk after the trunk where the car has that button, `hide:`
+    takes it away again, and every other car draws exactly the eight it had.
+    On the small cards it is a `buttons:` name, skipped on a car without the
+    button as defrost and charging are, and their defaults stay as they were.
+    A button the integration no longer provides keeps a restored state that
+    reads "unavailable" (a live one never does), and counts as none."""
+    assert _WITH_FRUNK[5:8] == ["trunk", "frunk", "find"], _WITH_FRUNK
+    for tag in ("geely-card", "geely-card-top"):
+        assert _mount(tag, _ACTION_ROW) == _ALL_ACTIONS, tag
+        assert _mount(tag, _ACTION_ROW, frunk="unknown") == _WITH_FRUNK, tag
+        assert _mount(tag, _ACTION_ROW, frunk="2026-12-01T00:21:29+00:00") == _WITH_FRUNK, tag
+        assert _mount(tag, _ACTION_ROW, frunk="unavailable") == _ALL_ACTIONS, tag
+        assert _mount(tag, _ACTION_ROW, cfg={"hide": ["Frunk"]},
+                      frunk="unknown") == _ALL_ACTIONS, tag
+    assert _mount("geely-card-compact", _ACTS, frunk="unknown") == [
+        "lock", "unlock", "rapidheat", "rapidcool", "defrost", "trunk"]
+    assert _mount("geely-card-strip", _ACTS, frunk="unknown") == [
+        "unlock", "rapidheat", "rapidcool", "trunk", "find"]
+    assert _mount("geely-card-mini", _ACTS, frunk="unknown") == [
+        "unlock", "rapidheat", "rapidcool"]
+    for tag in ("geely-card-strip", "geely-card-mini", "geely-card-compact"):
+        cfg = {"buttons": ["trunk", "Frunk"]}
+        assert _mount(tag, _ACTS, cfg=cfg, frunk="unknown") == ["trunk", "frunk"], tag
+        assert _mount(tag, _ACTS, cfg=cfg) == ["trunk"], tag
+        assert _mount(tag, _ACTS, cfg=cfg, frunk="unavailable") == ["trunk"], tag
+
+
+def test_the_frunk_button_says_frunk_and_looks_unlike_the_trunk():
+    """Its own word in every language, never the trunk's (two TRUNK buttons
+    side by side, one opening the frunk, would be worse than none), and an
+    icon that shares no stroke with the trunk's: the strip and the mini draw
+    no labels, so there the icon is all that tells the two apart, and the
+    trunk's own strokes mirrored read the same at that size."""
+    import re
+
+    def shares_a_stroke(icon, trunk):
+        strokes = re.findall(r'\bd="([^"]+)"', trunk)
+        assert strokes, trunk
+        return any(f'd="{s}"' in icon for s in strokes)
+
+    probe = """(() => {
+        const b = el.shadowRoot.querySelector('[data-act="frunk"]');
+        const t = el.shadowRoot.querySelector('[data-act="trunk"]');
+        return { label: b.querySelector("span").textContent.trim(),
+                 title: b.getAttribute("title"),
+                 icon: b.querySelector("svg").innerHTML,
+                 trunkIcon: t.querySelector("svg").innerHTML };
+    })()"""
+    for tag in ("geely-card", "geely-card-top"):
+        got = _mount(tag, probe, frunk="unknown", country="AU")
+        assert got["label"] == "Frunk" and got["title"] == "Frunk", (tag, got)
+        assert "<path" in got["icon"] and "undefined" not in got["icon"], got
+        assert not shares_a_stroke(got["icon"], got["trunkIcon"]), (tag, got)
+    got = _mount("geely-card-strip", probe, cfg={"buttons": ["trunk", "frunk"]},
+                 frunk="unknown")
+    assert not shares_a_stroke(got["icon"], got["trunkIcon"]), got
+    label = """el.shadowRoot.querySelector('[data-act="frunk"] span').textContent"""
+    for lang, word in (("th", "กระโปรงหน้า"), ("it", "Bagagliaio anteriore"),
+                       ("bg", "Преден багажник")):
+        assert _mount_lang("geely-card", label, lang, frunk="unknown") == word, lang
+
+
+def test_the_frunk_button_arms_first_and_then_presses_unlock_frunk():
+    """Two taps, as Unlock and Trunk take: the first arms it and sends nothing,
+    the second presses Unlock Frunk itself. The entity is named in the check,
+    so a copy of the trunk's line that still pressed Unlock Trunk fails here.
+    A moving car gets nothing, however the tap arrives."""
+    script = """() => {
+        const out = {};
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({ frunk: "unknown" });
+        el.hass = hass;
+        const q = () => el.shadowRoot.querySelector('[data-act="frunk"]');
+        q().click();
+        out.armed = [q().classList.contains("armed"), q().textContent.trim(),
+                     hass.serviceCalls.length];
+        el._armedAt = -1e9;   // the second tap after the least gap (tapTwice)
+        q().click();
+        out.sent = hass.serviceCalls.map((c) => [c[0], c[1], c[2].entity_id]);
+
+        const strip = document.createElement("geely-card-strip");
+        document.body.appendChild(strip);
+        strip.setConfig({ buttons: ["frunk"] });
+        const h2 = window.mkHass({ frunk: "unknown" });
+        strip.hass = h2;
+        strip._onAction("frunk");
+        const first = h2.serviceCalls.length;
+        strip._armedAt = -1e9;
+        strip._onAction("frunk");
+        out.strip = [first, h2.serviceCalls.map((c) => c[2].entity_id)];
+
+        const moving = document.createElement("geely-card");
+        document.body.appendChild(moving);
+        moving.setConfig({});
+        const h3 = window.mkHass({ frunk: "unknown", speed: "63", engine: "Running" });
+        moving.hass = h3;
+        moving._onAction("frunk"); moving._onAction("frunk");
+        out.driving = h3.serviceCalls.length;
+        return out;
+    }"""
+    got = _evaluate(script)
+    assert got["armed"] == [True, "sure?", 0], got
+    assert got["sent"] == [["button", "press", "button.car_unlock_frunk"]], got
+    assert got["strip"] == [0, ["button.car_unlock_frunk"]], got
+    assert got["driving"] == 0, got
+
+
+def test_a_renamed_frunk_button_is_still_drawn_and_pressed():
+    """An entity id renamed on the same car is found by its suffix, and the
+    Frunk button keys on this one: without it in that list the button would
+    vanish with the rename."""
+    script = """() => {
+        const el = document.createElement("geely-card");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({ frunk: "unknown", frunkId: "button.ex2_unlock_frunk" });
+        el.hass = hass;
+        const row = [...el.shadowRoot.querySelectorAll(".actions [data-act]")]
+            .map((b) => b.dataset.act);
+        tapTwice(el, "frunk");
+        return { row, sent: hass.serviceCalls.map((c) => c[2].entity_id) };
+    }"""
+    got = _evaluate(script)
+    assert got["row"] == _WITH_FRUNK, got
+    assert got["sent"] == ["button.ex2_unlock_frunk"], got
+
+
+def test_the_frunk_button_appears_without_any_other_state_changing():
+    """The render is skipped when the watched signature is unchanged, so a
+    card that did not watch Unlock Frunk would not draw the button for a car
+    that gains it on a reload until something else moved."""
+    script = """() => {
+        const out = [];
+        for (const [tag, cfg] of [["geely-card", {}], ["geely-card-top", {}],
+                                  ["geely-card-strip", { buttons: ["frunk"] }]]) {
+            const el = document.createElement(tag);
+            document.body.appendChild(el);
+            el.setConfig(cfg);
+            el.hass = window.mkHass({});
+            const before = !!el.shadowRoot.querySelector('[data-act="frunk"]');
+            el.hass = window.mkHass({ frunk: "unknown" });
+            const after = !!el.shadowRoot.querySelector('[data-act="frunk"]');
+            out.push([tag, before, after]);
+            el.remove();
+        }
+        return out;
+    }"""
+    assert _evaluate(script) == [["geely-card", False, True],
+                                 ["geely-card-top", False, True],
+                                 ["geely-card-strip", False, True]]
+
+
+def test_the_defrost_button_lights_while_defrost_is_on():
+    probe = """el.shadowRoot.querySelector('[data-act="defrost"]').classList.contains("on")"""
+    assert _mount("geely-card-strip", probe, cfg={"buttons": ["defrost"]}, defrost="on") is True
+    assert _mount("geely-card-strip", probe, cfg={"buttons": ["defrost"]}, defrost="off") is False
+
+
+def test_a_map_app_can_be_one_of_the_buttons():
+    """#87: navigate to the car from the compact card without a button-card
+    beside it. A map name in `buttons:` draws the same link the full card's
+    row does, in its place among the other buttons."""
+    probe = """[...el.shadowRoot.querySelectorAll('.actions > *')].map((b) =>
+        b.tagName === "A" ? ["link", b.getAttribute("href")] : ["button", b.dataset.act])"""
+    got = _mount("geely-card-compact", probe, cfg={"buttons": ["lock", "maps", "waze"]},
+                 at=[32.0853, 34.7818])
+    assert got == [
+        ["button", "unlock"],
+        ["link", "https://www.google.com/maps/dir/?api=1&destination=32.085300,34.781800"],
+        ["link", "https://www.waze.com/ul?ll=32.085300,34.781800&navigate=yes"],
+    ], got
+    # The strip and the mini take them as well.
+    assert _mount("geely-card-strip", _NAV_BTNS, cfg={"buttons": ["here"]}, at=[1.5, 2.5]) == [
+        ["HERE", "https://share.here.com/r/1.500000,2.500000"]]
+    assert _mount("geely-card-mini", _NAV_BTNS, cfg={"buttons": ["apple"]}, at=[1.5, 2.5]) == [
+        ["Apple Maps", "https://maps.apple.com/?daddr=1.500000,2.500000"]]
+
+
+def test_a_map_button_waits_for_a_position():
+    """A link to 0,0 is worse than none, on a button as on the row."""
+    assert _mount("geely-card-compact", _NAV_BTNS, cfg={"buttons": ["maps"]}) == []
+    assert _mount("geely-card-compact", _NAV_BTNS, cfg={"buttons": ["maps"]}, at=[0, 0]) == []
+
+
+def test_a_map_button_is_the_size_of_the_buttons_beside_it():
+    """An anchor is not a button: it brings an underline and the card's line
+    height, and either would set it apart from its neighbours."""
+    probe = """[...el.shadowRoot.querySelectorAll('.actions > *')].map((b) => {
+        const r = b.getBoundingClientRect();
+        return [Math.round(r.width), Math.round(r.height),
+                getComputedStyle(b).textDecorationLine]; })"""
+    for tag in ("geely-card-compact", "geely-card-strip", "geely-card-mini"):
+        got = _mount(tag, probe, cfg={"buttons": ["lock", "maps"]}, at=[1.5, 2.5])
+        assert len(got) == 2 and got[0] == got[1], (tag, got)
+
+
+def test_a_map_button_stays_live_while_driving():
+    """It opens a map and never touches the car, so the driving lock - which
+    greys out every command - leaves it alone, as it does the full card's row."""
+    probe = """{
+        commands: [...el.shadowRoot.querySelectorAll('.actions [data-act]')].map((b) => b.disabled),
+        link: el.shadowRoot.querySelector('.actions a.nav').getAttribute("href"),
+    }"""
+    got = _mount("geely-card-strip", probe, cfg={"buttons": ["lock", "maps"]},
+                 at=[1.5, 2.5], speed="63", engine="Running")
+    assert got["commands"] == [True], got
+    assert got["link"].startswith("https://www.google.com/maps/"), got
+
+
+def test_a_map_button_follows_the_car_when_it_moves():
+    """The tracker's state is a zone name - "not_home" stays "not_home" while
+    the car crosses town - so a card watching only the state would keep
+    pointing at where the car used to be."""
+    script = """() => {
+        const el = document.createElement("geely-card-strip");
+        document.body.appendChild(el);
+        el.setConfig({ buttons: ["maps"] });
+        el.hass = window.mkHass({ at: [1.5, 2.5] });
+        el.hass = window.mkHass({ at: [3.5, 4.5] });
+        return el.shadowRoot.querySelector("a.nav").getAttribute("href");
+    }"""
+    got = _evaluate(script)
+    assert got.endswith("destination=3.500000,4.500000"), got
+
+
+def test_nav_mode_locate_shows_the_car_instead_of_a_route():
+    """#87: someone who knows the way only wants to see where the car is.
+    `nav_mode: locate` turns every map link - the full card's row and the
+    buttons alike - into the app's own show-a-place link, and drops the travel
+    mode, which a pin has no use for."""
+    row = dict(_mount("geely-card", _nav_probe(),
+                      cfg={"nav": ["maps", "waze", "apple", "here"],
+                           "nav_mode": "locate", "nav_travel": "walking"},
+                      at=[1.5, 2.5]))
+    assert row == {
+        "Maps": "https://www.google.com/maps/search/?api=1&query=1.500000,2.500000",
+        "Waze": "https://www.waze.com/ul?ll=1.500000,2.500000",
+        "Apple Maps": "https://maps.apple.com/place?coordinate=1.500000,2.500000",
+        "HERE": "https://share.here.com/l/1.500000,2.500000",
+    }, row
+    headings = _mount("geely-card", """[...el.shadowRoot.querySelectorAll(".csub")]
+        .map((n) => n.textContent.trim())""", cfg={"nav_mode": "locate"}, at=[1.5, 2.5])
+    assert "Where the car is" in headings and "Navigate to the car" not in headings, headings
+    btn = _mount("geely-card-compact", """(() => {
+            const a = el.shadowRoot.querySelector('.actions a.nav');
+            return [a.getAttribute("href"), a.getAttribute("title")];
+        })()""", cfg={"buttons": ["maps"], "nav_mode": "locate"}, at=[1.5, 2.5])
+    assert btn == ["https://www.google.com/maps/search/?api=1&query=1.500000,2.500000",
+                   "Show the car in Maps"], btn
+
+
+# --------------------------------------------- windows open/close + indicator
+
+def test_windows_cover_shows_open_close_and_lights_when_open():
+    """The RWS windows command shipped, but the card had no control for it.
+    The full card now carries a Windows Open/Close pair that lights when the
+    windows are open - the same cover row that already does sunroof/shade."""
+    got = _mount("geely-card", """(() => {
+            const pairs = [...el.shadowRoot.querySelectorAll('.cpair')];
+            const w = pairs.find(p => p.querySelector('[data-act="windows_open"]'));
+            if (!w) return { present: false };
+            return {
+                present: true,
+                on: w.classList.contains('on'),
+                acts: [...w.querySelectorAll('[data-act]')].map(b => b.dataset.act),
+            };
+        })()""", covers={"windows": "open"})
+    assert got["present"] is True, got
+    assert got["on"] is True, got                       # open -> the pair lights
+    assert got["acts"] == ["windows_open", "windows_close"], got
+
+
+def test_windows_cover_is_not_lit_when_closed():
+    got = _mount("geely-card", """(() => {
+            const p = [...el.shadowRoot.querySelectorAll('.cpair')]
+                .find(x => x.querySelector('[data-act="windows_open"]'));
+            return { on: p.classList.contains('on') };
+        })()""", covers={"windows": "closed"})
+    assert got["on"] is False, got
+
+
+def test_no_windows_control_without_the_cover_entity():
+    got = _mount("geely-card", """
+            !![...el.shadowRoot.querySelectorAll('[data-act="windows_open"]')].length
+        """)
+    assert got is False, got
+
+
+def test_opening_the_windows_asks_first_and_then_opens():
+    """The windows open the car to anyone passing, and one tap on Open used
+    to send it. Now the first tap arms the button - "sure?", nothing sent - and
+    the second opens, on the full card and on the top card, whose climate
+    panel draws the same row. Closing never asks."""
+    # A card per tap: a command sent holds every control for the cooldown.
+    script = """() => {
+        const run = (act, taps, tag = "geely-card") => {
+            const el = document.createElement(tag);
+            document.body.appendChild(el);
+            el.setConfig({});
+            el.hass = window.mkHass({ covers: { windows: "closed" } });
+            const q = () => el.shadowRoot.querySelector(`[data-act="${act}"]`);
+            q().click();
+            const first = [q().classList.contains("armed"), q().textContent.trim(),
+                           el._hass.serviceCalls.length];
+            if (taps === 2) {
+                el._armedAt = -1e9;   // the second tap after the least gap (tapTwice)
+                q().click();
+            }
+            const calls = el._hass.serviceCalls.map((c) => [c[1], c[2].entity_id]);
+            el.remove();
+            return [first, calls];
+        };
+        return { windows: run("windows_open", 2),
+                 close: run("windows_close", 1),
+                 top: run("windows_open", 2, "geely-card-top") };
+    }"""
+    got = _evaluate(script)
+    assert got["windows"] == [[True, "sure?", 0],
+                              [["open_cover", "cover.car_all_windows"]]], got
+    assert got["top"] == got["windows"], got
+    assert got["close"] == [[False, "Close", 1],
+                            [["close_cover", "cover.car_all_windows"]]], got
+
+
+def test_windows_show_their_open_percentage_when_partly_open():
+    """The car reports a per-window position (a vent crack ~8%), so a partly
+    open window reads e.g. "Windows 8%" rather than a bare "open"."""
+    got = _mount("geely-card", """
+            [...el.shadowRoot.querySelectorAll('.cpair')]
+              .find(p => p.querySelector('[data-act="windows_open"]'))
+              .querySelector('span').textContent.trim()
+        """, covers={"windows": "open", "windowsPos": 8})
+    assert got == "Windows 8%", got
+
+
+def test_windows_hide_the_percentage_when_fully_open_or_closed():
+    full = _mount("geely-card", """
+            [...el.shadowRoot.querySelectorAll('.cpair')]
+              .find(p => p.querySelector('[data-act="windows_open"]'))
+              .querySelector('span').textContent.trim()
+        """, covers={"windows": "open", "windowsPos": 100})
+    assert full == "Windows", full   # 100% -> just "Windows" (fully down)
+    closed = _mount("geely-card", """
+            [...el.shadowRoot.querySelectorAll('.cpair')]
+              .find(p => p.querySelector('[data-act="windows_open"]'))
+              .querySelector('span').textContent.trim()
+        """, covers={"windows": "closed", "windowsPos": 0})
+    assert closed == "Windows", closed
+
+
+# ------------------------------------- compact card: the windows chip + menu
+
+def test_compact_windows_chip_appears_only_when_open_with_a_proportional_fill():
+    got = _mount("geely-card-compact", """(() => {
+            const c = el.shadowRoot.querySelector('.chip.lvl[data-act="windows_open"], .chip.lvl[data-act="windows_menu"]');
+            return c ? { text: c.textContent.trim(), lvl: c.style.getPropertyValue('--lvl').trim() } : null;
+        })()""", covers={"windows": "open", "windowsPos": 8})
+    assert got is not None, "no windows chip while open"
+    assert "8%" in got["text"], got
+    assert got["lvl"] == "0.08", got            # 8% -> 0.08 of the chip lit
+
+
+def test_compact_windows_chip_absent_when_closed():
+    got = _mount("geely-card-compact", """
+            !!el.shadowRoot.querySelector('[data-act="windows_menu"]')
+        """, covers={"windows": "closed", "windowsPos": 0})
+    assert got is False, got
+
+
+def test_compact_windows_chip_opens_an_open_close_menu_that_acts():
+    """Open asks twice here too, and the menu stays up for the second tap: a
+    second tap made with the first does nothing, even when a long task holds
+    it back 700 ms (the gap is timed between the taps), and one made after
+    the least gap opens the windows and closes the menu. Close sends on one
+    tap."""
+    script = """() => new Promise((done) => {
+        const el = document.createElement("geely-card-compact");
+        document.body.appendChild(el);
+        // A short cooldown: a command sent holds every control for it.
+        el.setConfig({ cooldown: 0.05 });
+        el.hass = window.mkHass({ covers: { windows: "open", windowsPos: 8 } });
+        const calls = () => el._hass.serviceCalls.map((c) => [c[1], c[2].entity_id]);
+        // A closed menu leaves the page a moment later (its close event).
+        const menu = () => document.querySelector("dialog[open] .win-menu");
+        const button = (word) => [...menu().querySelectorAll("button")]
+            .find((b) => b.textContent.trim() === word);
+        el.shadowRoot.querySelector('[data-act="windows_menu"]').click();
+        const out = { labels: [...menu().querySelectorAll("button")].map((b) => b.textContent.trim()) };
+        const first = new MouseEvent("click"), second = new MouseEvent("click");
+        button("Open").dispatchEvent(first);
+        out.armed = [button("sure?").classList.contains("armed"), calls().length];
+        const until = performance.now() + 700;
+        while (performance.now() < until) { /* a long task between the two halves */ }
+        button("sure?").dispatchEvent(second);
+        out.tooSoon = [calls().length, !!menu()];
+        // A throw inside a timer would leave this promise pending for good.
+        const step = (fn) => () => {
+            try { fn(); } catch (e) { out.error = String(e); done(out); }
+        };
+        setTimeout(step(() => {
+            button("sure?").click();
+            out.opened = [calls(), !!menu()];
+            setTimeout(step(() => {
+                el.shadowRoot.querySelector('[data-act="windows_menu"]').click();
+                button("Close").click();
+                out.closed = [calls().length, !!menu()];
+                done(out);
+            }), 200);
+        }), 650);
+    })"""
+    got = _evaluate(script, timeout=8000)
+    assert got["labels"] == ["Open", "Close"], got
+    assert got["armed"] == [True, 0], got
+    assert got["tooSoon"] == [0, True], got
+    assert got["opened"] == [[["open_cover", "cover.car_all_windows"]], False], got
+    assert got["closed"] == [2, False], got
+
+
+# ------------------------------------------- #130: an E2's placeholder day
+
+_SERVICE_ROW = """[...el.shadowRoot.querySelectorAll('.row')]
+        .filter((r) => r.querySelector('span') && r.querySelector('span').textContent === 'Service in')
+        .map((r) => ({ text: r.querySelector('b').textContent, warn: r.classList.contains('warn') }))"""
+
+
+def test_the_service_row_keeps_the_distance_when_the_days_are_unknown():
+    """An E2's cloud sends a constant 1 for the days to service, which the
+    integration reads as unknown on those cars (#130). The row used to read
+    just "—" then, dropping a distance that is real; before the fix it read
+    "1 d" and lit amber on a car with about 220 days left. Both cards that
+    carry the row are held to it."""
+    for tag in ("geely-card", "geely-card-top"):
+        assert _mount(tag, _SERVICE_ROW, service={"days": "unknown", "km": "17898"}) == [
+            {"text": "— / 17898 km", "warn": False}], tag
+        assert _mount(tag, _SERVICE_ROW, service={"days": "220", "km": "17898"}) == [
+            {"text": "220 d / 17898 km", "warn": False}], tag
+        assert _mount(tag, _SERVICE_ROW, service={"days": "12", "km": "unknown"}) == [
+            {"text": "12 d / —", "warn": True}], tag
+        assert _mount(tag, _SERVICE_ROW, service={"days": "unknown", "km": "unavailable"}) == [
+            {"text": "—", "warn": False}], tag
+
+
+# --------------------------------------- the top view, drawn as it stands
+
+_TOP_STATE = r"""(() => {
+    const svg = el.shadowRoot.querySelector('.cartop');
+    const status = el.shadowRoot.querySelector('.status');
+    return {
+      cls: svg.getAttribute('class').split(/\s+/),
+      wins: [...el.shadowRoot.querySelectorAll('.cartop .win.open')]
+        .map((w) => w.closest('.door').classList[1]),
+      tyres: Object.fromEntries([...el.shadowRoot.querySelectorAll('.cartop .tyre')]
+        .map((g) => [g.classList[1], g.classList[2] || ''])),
+      values: [...el.shadowRoot.querySelectorAll('.cartop text.tv-val')].map((t) => t.textContent),
+      status: status.textContent.trim(),
+      statusCls: status.className,
+    };
+})()"""
+
+
+def test_the_top_view_opens_each_door_on_its_own_side():
+    """A door is drawn open, not only flagged. An open door puts its
+    d-<corner> class on the drawing, and the front pair follows the driver's
+    side the way the dots do (#18)."""
+    for country, cfg, want in (("IL", {}, "d-fl"), ("AU", {}, "d-fr"),
+                               ("IL", {"rhd": True}, "d-fr")):
+        got = _mount("geely-card-top", _TOP_STATE, cfg=cfg, country=country,
+                     driverDoor="on")
+        doors = [c for c in got["cls"] if c.startswith("d-")]
+        assert doors == [want], (country, cfg, got["cls"])
+
+
+def test_the_top_view_opens_the_windows_the_car_names():
+    """cover.all_windows' open_windows names windows in the doors' words, so
+    the front pair swaps on a right-hand-drive car as the doors do and the rear
+    pair never swaps. Without the attribute, no window opens."""
+    covers = {"windows": "open", "openWindows": ["driver", "rear_right"]}
+    got = _mount("geely-card-top", _TOP_STATE, country="IL", covers=covers)
+    assert sorted(got["wins"]) == ["fl", "rr"], got["wins"]
+    got = _mount("geely-card-top", _TOP_STATE, country="AU", covers=covers)
+    assert sorted(got["wins"]) == ["fr", "rr"], got["wins"]
+    got = _mount("geely-card-top", _TOP_STATE, country="IL", covers={"windows": "open"})
+    assert got["wins"] == [], got["wins"]
+
+
+def test_the_top_view_reads_each_tire_against_the_thresholds():
+    """The comparison is in kPa, whatever unit Home Assistant shows. Under
+    190 is low and under 100 is flat. A 0 among reporting tires is a silent
+    sensor, never a puncture. A car that reports no tire at all keeps every
+    wheel plain. The card options move both thresholds."""
+    got = _mount("geely-card-top", _TOP_STATE, tires=["165", "40", "0", "231"])
+    assert got["tyres"] == {"fl": "low", "fr": "flat", "rl": "na", "rr": ""}, got["tyres"]
+    assert got["values"][2] == "—", got["values"]
+    assert got["status"] == "Puncture · check tire" and "danger" in got["statusCls"], got
+    got = _mount("geely-card-top", _TOP_STATE, tires=["23", "36", "33", "34"], tireUnit="psi")
+    assert got["tyres"] == {"fl": "low", "fr": "", "rl": "", "rr": ""}, got["tyres"]
+    assert got["status"] == "Tire pressure low" and "warn" in got["statusCls"], got
+    got = _mount("geely-card-top", _TOP_STATE, tires=["0.9", "2.4", "2.4", "2.4"], tireUnit="bar")
+    assert got["tyres"]["fl"] == "flat", got["tyres"]
+    got = _mount("geely-card-top", _TOP_STATE, tires=["unknown"] * 4)
+    assert got["tyres"] == {"fl": "", "fr": "", "rl": "", "rr": ""}, got["tyres"]
+    got = _mount("geely-card-top", _TOP_STATE, cfg={"tire_low": 240, "tire_flat": 150},
+                 tires=["230", "140", "250", "260"])
+    assert got["tyres"] == {"fl": "low", "fr": "flat", "rl": "", "rr": ""}, got["tyres"]
+
+
+def test_the_top_view_raises_the_hood_and_tailgate():
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const hass = window.mkHass({});
+        hass.states["binary_sensor.car_hood"].state = "on";
+        hass.states["binary_sensor.car_trunk"].state = "on";
+        el.hass = hass;
+        return {
+          cls: el.shadowRoot.querySelector(".cartop").getAttribute("class").split(/\s+/),
+          open: [...el.shadowRoot.querySelectorAll(".cartop .tv-stat.open")].map((t) => t.textContent.trim()),
+        };
+    }""")
+    assert {"hood", "trunk"} <= set(got["cls"]), got
+    assert got["open"] == ["Open", "Open"], got
+
+
+def test_a_change_moves_the_drawing_and_only_a_lock_change_flashes():
+    """The card re-renders its whole body. So the drawing first appears as it
+    was, and takes the new state two frames later, which is what lets a door
+    swing. An update that changes nothing about the car moves nothing and
+    plays no flash. Locking or unlocking flashes the indicators once."""
+    got = _evaluate(r"""async () => {
+        const frames = () => new Promise((r) => requestAnimationFrame(
+          () => requestAnimationFrame(() => setTimeout(r, 0))));
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const cls = () => el.shadowRoot.querySelector(".cartop").getAttribute("class").split(/\s+/);
+        el.hass = window.mkHass({});
+        const first = cls();
+        el.hass = window.mkHass({ driverDoor: "on" });
+        const before = cls();
+        await frames();
+        const after = cls();
+        el.hass = window.mkHass({ driverDoor: "on" });
+        await frames();
+        const same = cls();
+        const h = window.mkHass({ driverDoor: "on" });
+        h.states["lock.car_doors"].state = "unlocked";
+        el.hass = h;
+        await frames();
+        const unlocked = cls();
+        return { first, before, after, same, unlocked };
+    }""")
+    assert "d-fl" not in got["first"] and "flash" not in got["first"], got
+    assert "d-fl" not in got["before"], got
+    assert "d-fl" in got["after"], got
+    assert "flash" not in got["same"], got
+    assert "flash" in got["unlocked"] and "locked" not in got["unlocked"], got
+
+
+def test_the_top_view_can_be_told_to_hold_still():
+    """`animations: false` stops what moves, not only names a class: an open
+    door then stands open with no transition and its dot does not blink."""
+    probe = r"""(() => {
+        const svg = el.shadowRoot.querySelector('.cartop');
+        const cs = (q) => getComputedStyle(el.shadowRoot.querySelector(q));
+        return { cls: svg.getAttribute('class').split(/\s+/),
+                 door: cs('.cartop .door.fl').transitionDuration,
+                 dot: cs('.cartop .door.fl .ind').animationName };
+    })()"""
+    still = _mount("geely-card-top", probe, cfg={"animations": False}, driverDoor="on")
+    assert "noanim" in still["cls"] and still["door"] == "0s" and still["dot"] == "none", still
+    moving = _mount("geely-card-top", probe, driverDoor="on")
+    assert "noanim" not in moving["cls"] and moving["door"] != "0s", moving
+    assert moving["dot"] != "none", moving
+
+
+def test_find_ripples_the_top_view():
+    got = _mount("geely-card-top", r"""(() => {
+        el.shadowRoot.querySelector('[data-act="find"]').click();
+        return el.shadowRoot.querySelector('.cartop').getAttribute('class').split(/\s+/);
+    })()""")
+    assert "find" in got, got
+
+
+_TOP_STATUS = r"""(cases) => cases.map((c) => {
+    const el = document.createElement('geely-card-top');
+    document.body.appendChild(el);
+    el.setConfig({});
+    const h = window.mkHass(c.opts);
+    if (c.charging) h.states['sensor.car_charger_connection'] =
+        { entity_id: 'sensor.car_charger_connection', state: 'Charging', attributes: {} };
+    el.hass = h;
+    const st = el.shadowRoot.querySelector('.status');
+    const out = { name: c.name, text: st.textContent.trim(), cls: st.className };
+    el.remove();
+    return out;
+})"""
+
+
+def test_the_top_views_status_line_puts_a_puncture_first_and_a_low_tire_last():
+    """A puncture outranks everything, charging included. A low tire is named
+    only when nothing a driver acts on first - a charge, a drive, an opening -
+    holds the line, and only then does the line turn amber."""
+    low, flat = ["165", "230", "230", "230"], ["40", "230", "230", "230"]
+    got = _evaluate(_TOP_STATUS, arg=[
+        {"name": "flat charging", "opts": {"tires": flat}, "charging": True},
+        {"name": "low charging", "opts": {"tires": low}, "charging": True},
+        {"name": "low door", "opts": {"tires": low, "driverDoor": "on"}},
+        {"name": "low driving", "opts": {"tires": low, "speed": "50"}},
+        {"name": "low alone", "opts": {"tires": low}},
+    ])
+    by = {g["name"]: g for g in got}
+    assert by["flat charging"]["text"] == "Puncture · check tire", by
+    assert "danger" in by["flat charging"]["cls"], by
+    assert by["low charging"]["text"].startswith("Charging"), by
+    assert "warn" not in by["low charging"]["cls"], by
+    assert by["low door"]["text"] == "1 opening open", by
+    assert "warn" not in by["low door"]["cls"], by
+    assert by["low driving"]["text"].startswith("Driving"), by
+    assert "warn" not in by["low driving"]["cls"], by
+    assert by["low alone"]["text"] == "Tire pressure low" and "warn" in by["low alone"]["cls"], by
+
+
+def test_an_open_door_says_so_by_standing_open_not_by_a_word():
+    got = _mount("geely-card-top", r"""[...el.shadowRoot.querySelectorAll('.cartop .tv-stat')]
+        .map((t) => t.textContent.trim())""", driverDoor="on")
+    assert "Open" not in got and got.count("Closed") >= 3, got
+
+
+def test_a_redraw_with_nothing_changed_on_the_car_keeps_the_drawing_as_it_stands():
+    """Every poll re-renders the card. A render that changes something else -
+    the battery here - draws the car as it already stood, with no move and no
+    flash."""
+    got = _evaluate(r"""async () => {
+        const frames = () => new Promise((r) => requestAnimationFrame(
+          () => requestAnimationFrame(() => setTimeout(r, 0))));
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const cls = () => el.shadowRoot.querySelector(".cartop").getAttribute("class").split(/\s+/);
+        el.hass = window.mkHass({ driverDoor: "on" });
+        const node = el.shadowRoot.querySelector(".cartop");
+        const h = window.mkHass({ driverDoor: "on" });
+        h.states["sensor.car_battery"].state = "62";
+        el.hass = h;
+        const redrawn = el.shadowRoot.querySelector(".cartop") !== node;
+        const at_once = cls();
+        await frames();
+        return { redrawn, at_once, after: cls() };
+    }""")
+    assert got["redrawn"], got
+    assert "d-fl" in got["at_once"] and "flash" not in got["at_once"], got
+    assert "d-fl" in got["after"] and "flash" not in got["after"], got
+
+
+def test_a_card_hidden_by_a_condition_comes_back_drawing_the_car_as_it_is():
+    """Home Assistant keeps handing state to a card that a condition has taken
+    off the page. A door that shut meanwhile must not stand open when the card
+    is shown again."""
+    got = _evaluate(r"""async () => {
+        const frames = () => new Promise((r) => requestAnimationFrame(
+          () => requestAnimationFrame(() => setTimeout(r, 0))));
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        el.hass = window.mkHass({ driverDoor: "on" });
+        await frames();
+        el.remove();
+        el.hass = window.mkHass({});
+        await frames();
+        document.body.appendChild(el);
+        await frames();
+        return el.shadowRoot.querySelector(".cartop").getAttribute("class").split(/\s+/);
+    }""")
+    assert "d-fl" not in got, got
+
+
+def test_an_unread_lock_neither_unfolds_the_mirrors_nor_flashes():
+    """In an outage the lock reads unavailable. That is not an unlock: the
+    mirrors stay folded, and coming back locked plays no flash. A real unlock
+    after the outage still flashes."""
+    got = _evaluate(r"""async () => {
+        const frames = () => new Promise((r) => requestAnimationFrame(
+          () => requestAnimationFrame(() => setTimeout(r, 0))));
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const cls = () => el.shadowRoot.querySelector(".cartop").getAttribute("class").split(/\s+/);
+        const lock = (state) => {
+          const h = window.mkHass({});
+          h.states["lock.car_doors"].state = state;
+          return h;
+        };
+        el.hass = lock("locked");
+        el.hass = lock("unavailable");
+        await frames();
+        const outage = cls();
+        el.hass = lock("locked");
+        await frames();
+        const back = cls();
+        el.hass = lock("unavailable");
+        await frames();
+        el.hass = lock("unlocked");
+        await frames();
+        const unlocked = cls();
+        return { outage, back, unlocked };
+    }""")
+    assert "locked" in got["outage"] and "flash" not in got["outage"], got
+    assert "locked" in got["back"] and "flash" not in got["back"], got
+    assert "locked" not in got["unlocked"] and "flash" in got["unlocked"], got
+
+
+def test_the_mirrors_stay_out_while_a_locked_car_drives():
+    """A car that locks itself at speed is still driving: the lamps are on
+    and the mirrors stay out. Parked and locked, they fold."""
+    probe = "el.shadowRoot.querySelector('.cartop').getAttribute('class').split(/\\s+/)"
+    driving = _mount("geely-card-top", probe, speed="50")
+    assert "lights" in driving and "locked" not in driving, driving
+    parked = _mount("geely-card-top", probe)
+    assert "locked" in parked and "lights" not in parked, parked
+
+
+def test_a_tire_threshold_of_zero_turns_that_alarm_off():
+    got = _mount("geely-card-top", _TOP_STATE, cfg={"tire_low": 0},
+                 tires=["165", "40", "230", "230"])
+    assert got["tyres"] == {"fl": "", "fr": "flat", "rl": "", "rr": ""}, got["tyres"]
+    got = _mount("geely-card-top", _TOP_STATE, cfg={"tire_flat": 0},
+                 tires=["165", "40", "230", "230"])
+    assert got["tyres"] == {"fl": "low", "fr": "low", "rl": "", "rr": ""}, got["tyres"]
+
+
+def test_the_top_view_reads_the_tires_kpa_attribute_before_the_display_unit():
+    """The integration's tire sensors carry the reading in kPa as an
+    attribute. A display unit relabelled by hand cannot silence the alarm."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const h = window.mkHass({});
+        const t = h.states["sensor.car_tire_front_left"];
+        t.state = "1650"; t.attributes = { unit_of_measurement: "mbar", kPa: 165 };
+        el.hass = h;
+        return [...el.shadowRoot.querySelectorAll('.cartop .tyre')]
+          .map((g) => g.classList[1] + ":" + (g.classList[2] || ""));
+    }""")
+    assert "fl:low" in got, got
+
+
+def test_the_cars_own_cable_flag_draws_the_cable():
+    """On an E2 whose wallbox a relay switches off, the connection reads
+    unplugged with the cable in, and the car's own flag says plugged (#129)."""
+    got = _evaluate(r"""() => {
+        const el = document.createElement("geely-card-top");
+        document.body.appendChild(el);
+        el.setConfig({});
+        const h = window.mkHass({});
+        h.states["binary_sensor.car_plugged_in_reported"] =
+          { entity_id: "binary_sensor.car_plugged_in_reported", state: "on", attributes: {} };
+        el.hass = h;
+        return el.shadowRoot.querySelector(".cartop").getAttribute("class").split(/\s+/);
+    }""")
+    assert "plugged" in got, got

@@ -1,0 +1,337 @@
+# Geely Connect - comfort and maintenance automations
+#
+# WHAT THIS IS
+#   Five ready-to-use automations: weekday morning pre-heat, hot-cabin pre-cool,
+#   low tire pressure, service due soon, and 12V battery health.
+#
+# WHERE TO PASTE IT
+#   Save this file as:  <config>/automations/comfort-and-maintenance.yaml
+#   Then make sure configuration.yaml loads that folder. If you already have the
+#   default UI-managed automations file, use the labeled-key form so both load:
+#
+#     automation: !include automations.yaml
+#     automation manual: !include_dir_merge_list automations/
+#
+#   Restart Home Assistant (or Developer Tools > YAML > Reload automations).
+#   Alternatively, paste the list items below straight into automations.yaml.
+#
+# BEFORE YOU USE IT - search and replace:
+#   1. my_geely_ex5              -> your car's entity slug (Settings > Devices &
+#                                   Services > Geely Connect > any entity id)
+#   2. notify.mobile_app_your_phone -> your real notify service
+#                                   (Developer Tools > Actions > search "notify")
+#
+# AND SET climate_temperature_unit in BOTH climate automations to the unit Home
+# Assistant uses: Settings > System > General > Unit system - Metric is "°C",
+# US customary is "°F". Climate services take this unit, whatever unit the
+# temperature sensors show. Keep the quotes.
+#   Targets and thresholds below stay in Celsius. Temperature thresholds
+#   convert each sensor's own displayed unit before comparing; a sensor that
+#   shows no unit, or one other than °C or °F, never passes them.
+#   A Fahrenheit target is moved a hair toward the middle of the range: Home
+#   Assistant converts it back to Celsius, and 59.9 F would arrive as
+#   15.499999999999998 C, which Home Assistant's range check refuses.
+#
+# Every automation checks has_value() first, so nothing can fire on a sensor
+# that is unavailable or has not reported yet after a restart.
+# Numbers marked "TUNE" are safe defaults - adjust to taste.
+
+- id: geely_preheat_weekday_morning
+  alias: "Geely: pre-heat on cold weekday mornings"
+  description: >-
+    Warms the cabin before the commute on Mon-Fri when the car is parked at home
+    and it is cold outside.
+  mode: single
+  variables:
+    climate_temperature_unit: "°C"  # TUNE: match HA's temperature unit (see above).
+    target_temp_c: 22  # TUNE: cabin target in Celsius, valid range 15.5-28.5 C.
+  triggers:
+    # TUNE: departure prep time.
+    - trigger: time
+      at: "07:00:00"
+  conditions:
+    - condition: time
+      weekday:
+        - mon
+        - tue
+        - wed
+        - thu
+        - fri
+    # Only when the car is actually at home.
+    - condition: state
+      entity_id: device_tracker.my_geely_ex5_location
+      state: "home"
+    # Guard: skip if the outside temperature has not reported yet.
+    - condition: template
+      value_template: "{{ has_value('sensor.my_geely_ex5_exterior_temperature') }}"
+    # TUNE: cold threshold in degrees C. The sensor has to show °C or °F.
+    - condition: numeric_state
+      entity_id: sensor.my_geely_ex5_exterior_temperature
+      value_template: >-
+        {% set t = state.state | float(none) %}
+        {{ (t - 32) * 5 / 9 if t is not none and state.attributes.get('unit_of_measurement') == '°F'
+           else t if state.attributes.get('unit_of_measurement') == '°C' else none }}
+      below: 8
+    # TUNE: do not pre-heat on a nearly empty battery. Passes if the battery
+    # sensor is unavailable, so a missing reading never blocks the automation.
+    - condition: template
+      value_template: >-
+        {{ not has_value('sensor.my_geely_ex5_battery')
+           or states('sensor.my_geely_ex5_battery') | float(0) > 25 }}
+    # Guard: never fire remote commands at a climate entity that is offline.
+    - condition: template
+      value_template: "{{ has_value('climate.my_geely_ex5_climate') }}"
+  actions:
+    # Guard: Rapid Warming goes out first, so stop here when the setpoint that
+    # follows lies outside the range the climate entity shows - the unit above
+    # set wrongly, or a target out of range. Fahrenheit gets a degree's slack:
+    # Home Assistant shows the ends of the range in whole degrees there.
+    - condition: template
+      value_template: >-
+        {% set sent = target_temp_c * 9 / 5 + 32 if climate_temperature_unit == '°F' else target_temp_c %}
+        {% set slack = 1 if climate_temperature_unit == '°F' else 0 %}
+        {{ state_attr('climate.my_geely_ex5_climate', 'min_temp') - slack <= sent
+           <= state_attr('climate.my_geely_ex5_climate', 'max_temp') + slack }}
+    # ORDER MATTERS - keep this step ABOVE set_temperature. The rapid_*
+    # presets are a compound command that also forces the target temperature
+    # to the entity's own max (warming) or min (cooling), so a preset fired
+    # last would silently overwrite the setpoint chosen below.
+    # continue_on_error: a car that does not report preset support must not
+    # abort the run. Delete this step entirely if yours rejects it.
+    - action: climate.set_preset_mode
+      continue_on_error: true
+      target:
+        entity_id: climate.my_geely_ex5_climate
+      data:
+        preset_mode: Rapid Warming
+    # The car executes one remote command at a time and rejects the next with
+    # "the last request has not yet been executed" - so the setpoint below has
+    # to wait for the preset above to land. Firing them back to back left one
+    # owner's climate not running at all (issue #19).
+    - delay: "00:00:30"
+    # This single call both switches the climate on and sets the target, so
+    # there is no separate climate.set_hvac_mode step - one less remote
+    # command sent to the car.
+    # Convert the Celsius target to HA's climate service unit.
+    - action: climate.set_temperature
+      target:
+        entity_id: climate.my_geely_ex5_climate
+      data:
+        temperature: >-
+          {{ target_temp_c * 9 / 5 + 32 + (0.000000001 if target_temp_c < 22 else -0.000000001)
+             if climate_temperature_unit == '°F' else target_temp_c }}
+    - action: notify.mobile_app_your_phone
+      data:
+        title: "Geely: pre-heating"
+        message: >-
+          It is {{ states('sensor.my_geely_ex5_exterior_temperature') }}
+          {{ state_attr('sensor.my_geely_ex5_exterior_temperature', 'unit_of_measurement') or '' }}
+          outside. Warming the cabin to {{ target_temp_c }} C.
+
+- id: geely_precool_hot_cabin
+  alias: "Geely: pre-cool when the cabin gets hot"
+  description: >-
+    Requests AC cooling when the interior temperature climbs above a comfort
+    limit while the car is reported at home. Does not request window venting.
+  mode: single
+  variables:
+    climate_temperature_unit: "°C"  # TUNE: match HA's temperature unit (see above).
+    target_temp_c: 22  # TUNE: cabin target in Celsius, valid range 15.5-28.5 C.
+  triggers:
+    # TUNE: hot-cabin threshold in degrees C. "for" avoids reacting to a single
+    # noisy reading. The sensor has to show °C or °F.
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_interior_temperature
+      value_template: >-
+        {% set t = state.state | float(none) %}
+        {{ (t - 32) * 5 / 9 if t is not none and state.attributes.get('unit_of_measurement') == '°F'
+           else t if state.attributes.get('unit_of_measurement') == '°C' else none }}
+      above: 35
+      for: "00:05:00"
+  conditions:
+    # Guard: a numeric_state trigger can also fire on unavailable -> value.
+    - condition: template
+      value_template: "{{ has_value('sensor.my_geely_ex5_interior_temperature') }}"
+    - condition: state
+      entity_id: device_tracker.my_geely_ex5_location
+      state: "home"
+    # Guard: never fire remote commands at a climate entity that is offline.
+    # There is deliberately no "is it already cooling?" test here - the car
+    # reports no live AC flag, preset_mode is optimistic and falls back to
+    # "none" after about 30 seconds, so any such test would always pass and
+    # only look reassuring. Repeats are already prevented by the trigger
+    # firing on the 35 C crossing only, the 5 minute "for", and mode: single.
+    - condition: template
+      value_template: "{{ has_value('climate.my_geely_ex5_climate') }}"
+  actions:
+    # AC only: set_temperature also starts remote climate. Rapid Cooling is
+    # deliberately excluded: on the legacy backend it also requests window
+    # venting. Adding that preset is an explicit opt-in to its compound effects,
+    # not a substitute for this unattended AC-only example.
+    # Convert the Celsius target to HA's climate service unit.
+    - action: climate.set_temperature
+      target:
+        entity_id: climate.my_geely_ex5_climate
+      data:
+        temperature: >-
+          {{ target_temp_c * 9 / 5 + 32 + (0.000000001 if target_temp_c < 22 else -0.000000001)
+             if climate_temperature_unit == '°F' else target_temp_c }}
+    - action: notify.mobile_app_your_phone
+      data:
+        title: "Geely: pre-cooling"
+        message: >-
+          Cabin reported {{ states('sensor.my_geely_ex5_interior_temperature') }}
+          {{ state_attr('sensor.my_geely_ex5_interior_temperature', 'unit_of_measurement') or '' }}.
+          Requested AC cooling to {{ target_temp_c }} C; window venting was not requested.
+
+- id: geely_tire_pressure_low
+  alias: "Geely: tire pressure below limit"
+  description: >-
+    Alerts when any of the four tires drops below the low-pressure limit.
+  # One automation run per tire, so a slow leak on two tires reports both.
+  mode: queued
+  max: 4
+  triggers:
+    # CHECK THE UNIT BEFORE YOU RELOAD. The tire sensors are displayed in the
+    # pressure unit picked when the integration was set up, and the numbers
+    # below are compared against that displayed value - so a threshold in the
+    # wrong unit either alerts constantly or never alerts at all.
+    # Open Developer Tools > States, look up one tire sensor and read its
+    # unit, then set all four "below:" values to match:
+    #   psi -> 28    (used below - psi is the setup default)
+    #   kPa -> 193
+    #   bar -> 1.93
+    # TUNE: 28 psi is a conservative low-pressure warning for a typical
+    # passenger-car placard of 33-36 psi. Check the placard in your door jamb
+    # and adjust - raise it for an earlier warning, lower it if cold mornings
+    # nag you.
+    # "above: 0" means a parked car whose TPMS sensors are asleep and report 0
+    # is ignored; the trade-off is that a tire reading exactly 0 never alerts.
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_tire_front_left
+      above: 0
+      below: 28
+      for: "00:02:00"
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_tire_front_right
+      above: 0
+      below: 28
+      for: "00:02:00"
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_tire_rear_left
+      above: 0
+      below: 28
+      for: "00:02:00"
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_tire_rear_right
+      above: 0
+      below: 28
+      for: "00:02:00"
+  conditions:
+    - condition: template
+      value_template: "{{ has_value(trigger.entity_id) }}"
+  actions:
+    # The message prints the unit, so the first alert you get also tells you
+    # which unit the thresholds above need to be in.
+    - action: notify.mobile_app_your_phone
+      data:
+        title: "Geely: low tire pressure"
+        message: >-
+          {{ state_attr(trigger.entity_id, 'friendly_name') or trigger.entity_id }}
+          is {{ states(trigger.entity_id) }}
+          {{ state_attr(trigger.entity_id, 'unit_of_measurement') or '' }}.
+          Check the tire before driving.
+
+- id: geely_service_due_soon
+  alias: "Geely: service due soon"
+  description: >-
+    Reminds you when the next service is close, by time or by distance.
+  mode: single
+  triggers:
+    # TUNE: how much warning you want.
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_days_to_service
+      below: 30
+      id: days
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_distance_to_service
+      below: 1000
+      id: distance
+    # A numeric_state trigger only fires on the crossing, so an already-overdue
+    # car would stay silent after a restart. This Monday morning re-check keeps
+    # nagging. Delete this trigger (and the "or" block below) if it is too much.
+    - trigger: time
+      at: "09:00:00"
+      id: weekly_recheck
+  conditions:
+    # The weekly re-check only runs on Mondays AND only if something is due.
+    # The crossings themselves are never gated by the weekday.
+    - condition: or
+      conditions:
+        - condition: template
+          value_template: "{{ trigger.id != 'weekly_recheck' }}"
+        - condition: and
+          conditions:
+            - condition: time
+              weekday:
+                - mon
+            - condition: template
+              value_template: >-
+                {{ (has_value('sensor.my_geely_ex5_days_to_service')
+                    and states('sensor.my_geely_ex5_days_to_service') | float(9999) < 30)
+                   or (has_value('sensor.my_geely_ex5_distance_to_service')
+                    and states('sensor.my_geely_ex5_distance_to_service') | float(99999) < 1000) }}
+    # Guard: whichever sensor triggered must hold a real value. Note there is no
+    # "above:" limit on the triggers - both values go negative when overdue.
+    - condition: template
+      value_template: >-
+        {{ trigger.id == 'weekly_recheck' or has_value(trigger.entity_id) }}
+  actions:
+    # Only mention the figure that actually reported - a car that returns just
+    # one of the two would otherwise be announced as "unavailable days".
+    # Negative values mean the service is already past due, so they are
+    # rendered as "overdue" rather than as a minus sign.
+    - action: notify.mobile_app_your_phone
+      data:
+        title: "Geely: service due soon"
+        message: >-
+          {%- set ns = namespace(parts=[]) -%}
+          {%- if has_value('sensor.my_geely_ex5_days_to_service') -%}
+          {%- set d = states('sensor.my_geely_ex5_days_to_service') | float(0) -%}
+          {%- set ns.parts = ns.parts + [(d | abs | round | int) ~ (' days overdue' if d < 0 else ' days')] -%}
+          {%- endif -%}
+          {%- if has_value('sensor.my_geely_ex5_distance_to_service') -%}
+          {%- set k = states('sensor.my_geely_ex5_distance_to_service') | float(0) -%}
+          {%- set ns.parts = ns.parts + [(k | abs | round | int) ~ (' km overdue' if k < 0 else ' km')] -%}
+          {%- endif -%}
+          Next service: {{ ns.parts | join(' / ') }}.
+          Time to book an appointment.
+
+- id: geely_12v_battery_low
+  alias: "Geely: 12V battery low"
+  description: >-
+    Warns when the 12V (accessory) battery gets weak. A flat 12V battery leaves
+    the car unable to wake, unlock or start, even on a full traction battery.
+  mode: single
+  triggers:
+    # TUNE: warning level in percent. "above: 0" ignores a bogus 0 reading from
+    # a sleeping car; "for" rides out the short dip that a remote command or a
+    # wake-up causes, so only a sustained low level alerts.
+    - trigger: numeric_state
+      entity_id: sensor.my_geely_ex5_12v_battery
+      above: 0
+      below: 60
+      for: "00:10:00"
+  conditions:
+    - condition: template
+      value_template: "{{ has_value('sensor.my_geely_ex5_12v_battery') }}"
+  actions:
+    - action: notify.mobile_app_your_phone
+      data:
+        title: "Geely: 12V battery low"
+        message: >-
+          12V battery is at {{ states('sensor.my_geely_ex5_12v_battery') }} %
+          {%- if has_value('sensor.my_geely_ex5_12v_voltage') %}
+          ({{ states('sensor.my_geely_ex5_12v_voltage') }} V)
+          {%- endif %}.
+          Drive the car or have the 12V battery checked.
