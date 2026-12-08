@@ -412,38 +412,6 @@ def test_one_day_to_service_stays_one_on_every_other_car():
         assert _service("1", caps) == (1, 9000), caps
 
 
-# Live only on the secondary status block or the charge-server - or, for
-# Parking Comfort, behind a command the new route does not map (#88).
-_UNSERVED_KEYS = frozenset({
-    "sw_scheduled_charging",
-    "time_scheduled_charging_start", "time_scheduled_charging_end",
-})
-
-
-class _NewPlatformApi:
-    """What the platforms see of a ZeekrAdapter with an x-vin."""
-    serves_state = False
-    serves_charge_server = False
-
-    @staticmethod
-    def can_send(service_id):
-        return service_id not in ("RSM", "RCS")
-
-
-def test_a_new_platform_car_gets_no_entity_it_could_never_feed():
-    """On the new platform these read unknown forever and, where they are
-    controls, fail when pressed - the scheduled-charging switch with "charge-
-    server write not mapped yet". A tile that never says anything is worse than
-    no tile. The Charging switch stays: its state is real."""
-    if not have_homeassistant():
-        skip("homeassistant not installed")
-    got = _keys(_build_all(entry=_new_platform_entry(), api=_NewPlatformApi()))
-    assert got & _UNSERVED_KEYS == set(), got & _UNSERVED_KEYS
-    assert "sw_charging" in got and "bs_charger_plugged_in" in got
-    # The legacy client says nothing about itself and keeps every one of them.
-    assert _UNSERVED_KEYS <= _keys(_build_all())
-
-
 def test_full_exposure_keeps_fields_whose_curated_twin_was_not_built():
     """A path is only skipped by the raw pass when the curated entity that
     owns it was actually created. On a BEV the fuel rows do not exist, so a

@@ -118,25 +118,9 @@ _SECRET_KEYS: set = {
     # The scheduled-charging body sends the VIN in "pin", but the field is a
     # PIN by contract and a future firmware could put a real one there.
     "pin",
-    # New Geely EM (Zeekr) platform, forward-support for the in-progress #33.
-    # These config-entry keys carry the account password and the platform's
-    # session tokens - and the HF JWT alone authorises vehicle control, not
-    # just status - so a diagnostics download must never surface them. Written
-    # in the normalised (lower-cased, separator-free) form redact() compares
-    # against; the code that writes them into the entry may land later, but the
-    # safelist can know the names first. `zeekr_hf_expiry` is a timestamp, not
-    # a secret, and is deliberately absent so it stays readable.
-    "zeekraccesstoken", "zeekrrefreshtoken", "zeekrhftoken", "zeekrpassword",
-    # The new platform's opaque per-vehicle `x-vin` token (CONF_ZEEKR_ENC_VIN).
-    # With a live session it both addresses AND controls the car, so it is a
-    # capability secret, not just an identifier - redacted like the tokens
-    # above. Normalised form, matched by both passes; see diagnostics._REDACT.
-    "zeekrencvin",
-    # ...and the same token, should a gateway body name it back. It travels in
-    # the `x-vin` header, the only name seen for it; `xVin` and `encVin` are
-    # spellings a body might use. No answer seen so far carries one, but the
-    # Scheduled trip read hands its body on whole to the diagnostics report,
-    # as the status and the catalogue already do.
+    # Per-vehicle `x-vin` / `encVin` tokens if a gateway body ever echoes one
+    # back. It travels in the `x-vin` header; `xVin` and `encVin` are
+    # spellings a body might use.
     "xvin", "encvin",
     # The IDaaS user-center session token as it appears on the wire (the new
     # platform's login responses carry it as `tokenValue`). No path folds a
@@ -187,9 +171,9 @@ _IDENTIFYING_KEYS: set = {
     # keep beside that session's tokens - and still keeps after going back to
     # a version that does not store it.
     "sessionuserid",
-    # The other spellings zeekr_client.vehicle_vin() reads a vehicle record's
-    # VIN under. A record quoted whole may be another car in the same garage,
-    # whose VIN no value pass knows.
+    # Alternative spellings a vehicle record may carry its VIN under. A record
+    # quoted whole may be another car in the same garage, whose VIN no value
+    # pass knows.
     "vehiclevin", "vincode", "tboxvin",
 }
 
@@ -363,8 +347,8 @@ def hide_values(text: str, values: Iterable[Any]) -> str:
     would carry it whole into the log, an error Home Assistant shows or a
     diagnostics report. So the error text built from an answer has those
     values taken out here, before anything cuts it short - a cut through a
-    value leaves a prefix no replace can match. Both platforms' clients run
-    it (GeelyApi.hidden, ZeekrClient.hidden).
+    value leaves a prefix no replace can match. The API client runs it
+    (GeelyApi.hidden).
 
     Each value is matched in each of its quoted forms too (_quoted_forms):
     an answer folded in with str() quotes a value through repr(), and a

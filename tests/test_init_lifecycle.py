@@ -139,26 +139,6 @@ def _er_module(registry, per_entry=None):
                                          fromlist=["RegistryEntryDisabler"]).RegistryEntryDisabler)
 
 
-class _IssueRegistry:
-    """Stands in for homeassistant.helpers.issue_registry: records the Repairs
-    issues the integration raises and clears (#84)."""
-
-    def __init__(self):
-        self.created = []
-        self.deleted = []
-        self.IssueSeverity = types.SimpleNamespace(WARNING="warning", ERROR="error")
-
-    def async_create_issue(self, hass, domain, issue_id, **kw):
-        self.created.append((domain, issue_id, kw))
-
-    def async_delete_issue(self, hass, domain, issue_id):
-        self.deleted.append((domain, issue_id))
-
-
-def _ir_module():
-    return _IssueRegistry()
-
-
 def test_only_obsolete_unique_ids_are_purged():
     m = _mod()
     mk = lambda eid, uid, platform="geely_connect_ex2": types.SimpleNamespace(
@@ -531,10 +511,9 @@ def _entry(poll_mode="normal", **data_extra):
         add_update_listener=lambda fn: (lambda: None))
 
 
-def _setup(m, hass=None, entry=None, api_tweak=None, poll_mode="normal", ir=None):
+def _setup(m, hass=None, entry=None, api_tweak=None, poll_mode="normal"):
     hass = hass or _Hass()
     entry = entry or _entry(poll_mode=poll_mode)
-    ir = ir if ir is not None else _ir_module()
     made = {}
 
     def _api_factory(**kw):
@@ -552,7 +531,7 @@ def _setup(m, hass=None, entry=None, api_tweak=None, poll_mode="normal", ir=None
     fast = types.SimpleNamespace(sleep=_instant_sleep,
                                  CancelledError=asyncio.CancelledError)
     with _Patched(m, GeelyApi=_api_factory, DataUpdateCoordinator=_FakeCoordinator,
-                  er=_er_module(_EntityRegistry([])), ir=ir,
+                  er=_er_module(_EntityRegistry([])),
                   dr=types.SimpleNamespace(
                       async_get=lambda h: types.SimpleNamespace(
                           async_get_device=lambda identifiers: None)),
@@ -873,33 +852,6 @@ def test_an_entry_back_from_the_new_platform_asks_for_reauth_not_a_keyerror():
             raise AssertionError(f"a missing {missing} set up anyway")
 
 
-def test_a_legacy_entry_clears_the_new_platforms_token_issue():
-    """An entry reconfigured back from Geely EM keeps its entry id, and the
-    x-vin Repairs issue it raised there is keyed on that id. Setting up on
-    this backend clears it - also when the entry still has to re-authenticate
-    first - or its owner is told to paste a token the old login never reads
-    (#84)."""
-    m = _mod()
-    from homeassistant.exceptions import ConfigEntryAuthFailed
-
-    ir = _ir_module()
-    ok, *_ = _setup(m, ir=ir)
-    assert ok is True
-    assert ir.deleted == [("geely_connect_ex2", "x_vin_missing_e1")], ir.deleted
-    assert ir.created == [], ir.created
-
-    ir = _ir_module()
-    entry = _entry()
-    del entry.data["device_id"]
-    try:
-        _setup(m, entry=entry, ir=ir)
-    except ConfigEntryAuthFailed:
-        pass
-    else:
-        raise AssertionError("an entry without its device id set up anyway")
-    assert ir.deleted == [("geely_connect_ex2", "x_vin_missing_e1")], ir.deleted
-
-
 def test_an_expired_session_starts_reauth_not_a_retry_loop():
     m = _mod()
     api_mod = load("api")
@@ -1081,7 +1033,7 @@ def test_a_coordinator_that_rejects_its_interval_does_not_kill_the_poll():
     fast = types.SimpleNamespace(sleep=_instant_sleep,
                                  CancelledError=asyncio.CancelledError)
     with _Patched(m, GeelyApi=_api_factory, DataUpdateCoordinator=_Touchy,
-                  er=_er_module(_EntityRegistry([])), ir=_ir_module(),
+                  er=_er_module(_EntityRegistry([])),
                   dr=types.SimpleNamespace(
                       async_get=lambda h: types.SimpleNamespace(
                           async_get_device=lambda identifiers: None)),
@@ -1789,26 +1741,19 @@ def test_removal_shreds_the_key_directory_but_only_inside_our_storage():
         open(os.path.join(vin_dir, "key.pem"), "w").write("KEY")
         entry = types.SimpleNamespace(
             entry_id="e1", data={"cert_path": os.path.join(vin_dir, "cert.pem")})
-        ir = _ir_module()
-        with _Patched(m, ir=ir):
-            asyncio.run(m.async_remove_entry(hass, entry))
+        asyncio.run(m.async_remove_entry(hass, entry))
         assert not os.path.exists(vin_dir), "the key must not outlive the entry"
-        # Nor may the x-vin Repairs issue, which would point at a Configure
-        # page that no longer exists (#84).
-        assert ir.deleted == [("geely_connect_ex2", "x_vin_missing_e1")], ir.deleted
 
         outside = os.path.join(root, "not-ours")
         os.makedirs(outside)
         open(os.path.join(outside, "key.pem"), "w").write("KEY")
         evil = types.SimpleNamespace(
             entry_id="e2", data={"cert_path": os.path.join(outside, "cert.pem")})
-        with _Patched(m, ir=_ir_module()):
-            asyncio.run(m.async_remove_entry(hass, evil))
+        asyncio.run(m.async_remove_entry(hass, evil))
         assert os.path.exists(outside), "a path outside our storage was deleted"
 
-        with _Patched(m, ir=_ir_module()):
-            asyncio.run(m.async_remove_entry(
-                hass, types.SimpleNamespace(entry_id="e3", data={})))
+        asyncio.run(m.async_remove_entry(
+            hass, types.SimpleNamespace(entry_id="e3", data={})))
 
 
 def test_a_failed_shred_warns_instead_of_blocking_the_removal():
@@ -1834,7 +1779,7 @@ def test_a_failed_shred_warns_instead_of_blocking_the_removal():
         old_level = m._LOGGER.level
         m._LOGGER.setLevel(logging.INFO)
         try:
-            with _Patched(m, shutil=types.SimpleNamespace(rmtree=_boom), ir=_ir_module()):
+            with _Patched(m, shutil=types.SimpleNamespace(rmtree=_boom)):
                 asyncio.run(m.async_remove_entry(hass, entry))
         finally:
             m._LOGGER.removeHandler(handler)
@@ -1860,8 +1805,7 @@ def test_a_failed_shred_warns_instead_of_blocking_the_removal():
         try:
             with _Patched(m, shutil=types.SimpleNamespace(
                 rmtree=lambda *a, **k: (_ for _ in ()).throw(
-                    OSError(30, "Read-only file system", short_dir))),
-                    ir=_ir_module()):
+                    OSError(30, "Read-only file system", short_dir)))):
                 asyncio.run(m.async_remove_entry(hass, short_entry))
         finally:
             m._LOGGER.removeHandler(handler2)
@@ -1887,7 +1831,7 @@ def test_silent_partial_deletion_and_missing_child_never_claim_success():
                 if error:
                     raise error
 
-            with _Patched(m, ir=_ir_module()), \
+            with \
                     patch.object(m.shutil, "rmtree", incomplete), \
                     patch.object(m._LOGGER, "info") as info, \
                     patch.object(m._LOGGER, "warning") as warning:
@@ -1907,8 +1851,8 @@ def test_removal_of_absent_key_directory_stays_quiet():
         hass.config = types.SimpleNamespace(
             path=lambda *p: os.path.join(root, *p))
         entry = types.SimpleNamespace(
-            entry_id="e1", data={"vin": FAKE_VIN, "platform": "zeekr"})
-        with _Patched(m, ir=_ir_module()), \
+            entry_id="e1", data={"vin": FAKE_VIN, "platform": "legacy_migrated"})
+        with \
                 patch.object(m._LOGGER, "info") as info, \
                 patch.object(m._LOGGER, "warning") as warning:
             asyncio.run(m.async_remove_entry(hass, entry))
@@ -1990,9 +1934,8 @@ def test_symlinked_storage_directory_is_refused_with_real_symlink():
             {"legacy_cert_paths": [{"vin": FAKE_VIN}]},
         ):
             assert helpers.legacy_material_dirs(hass, data) == [], data
-            with _Patched(m, ir=_ir_module()):
-                asyncio.run(m.async_remove_entry(
-                    hass, types.SimpleNamespace(entry_id="e1", data=data)))
+            asyncio.run(m.async_remove_entry(
+                hass, types.SimpleNamespace(entry_id="e1", data=data)))
         assert os.path.exists(os.path.join(outside, "keep.txt"))
 
 
@@ -2038,8 +1981,7 @@ def test_outside_cert_path_with_matching_vin_never_deletes_storage_dir():
         outside_cert = os.path.join(outside_vin, "cert.pem")
         entry = types.SimpleNamespace(entry_id="e1", data={"cert_path": outside_cert})
         assert helpers.legacy_material_dirs(hass, entry.data) == []
-        with _Patched(m, ir=_ir_module()):
-            asyncio.run(m.async_remove_entry(hass, entry))
+        asyncio.run(m.async_remove_entry(hass, entry))
         assert os.path.exists(os.path.join(in_storage, "key.pem"))
 
         # Independently guard realpath(dirname(original)) != root (e.g. an
@@ -2077,9 +2019,8 @@ def test_multiple_legacy_directories_deduplicate_and_remove_idempotently():
             "vin": "L6T00000000000001",
             "legacy_cert_paths": [{"vin": FAKE_VIN}, {"vin": FAKE_VIN}],
         })
-        with _Patched(m, ir=_ir_module()):
-            asyncio.run(m.async_remove_entry(hass, entry))
-            asyncio.run(m.async_remove_entry(hass, entry))
+        asyncio.run(m.async_remove_entry(hass, entry))
+        asyncio.run(m.async_remove_entry(hass, entry))
         assert not os.path.exists(old) and not os.path.exists(current)
 
 
@@ -2096,17 +2037,15 @@ def test_removal_finds_the_key_directory_of_an_entry_that_moved_platforms():
         os.makedirs(vin_dir)
         open(os.path.join(vin_dir, "key.pem"), "w").write("KEY")
         entry = types.SimpleNamespace(
-            entry_id="e1", data={"vin": FAKE_VIN, "platform": "zeekr"})
-        with _Patched(m, ir=_ir_module()):
-            asyncio.run(m.async_remove_entry(hass, entry))
+            entry_id="e1", data={"vin": FAKE_VIN, "platform": "legacy_migrated"})
+        asyncio.run(m.async_remove_entry(hass, entry))
         assert not os.path.exists(vin_dir), "the key outlived the entry"
         # A VIN that is not a plain identifier never becomes a path, and a car
         # that never had a key directory (a new-platform-native entry) is left
         # alone without a word in the log.
         for vin in ("../not-ours", "L6T00000000000001"):
-            with _Patched(m, ir=_ir_module()):
-                asyncio.run(m.async_remove_entry(hass, types.SimpleNamespace(
-                    entry_id="e2", data={"vin": vin})))
+            asyncio.run(m.async_remove_entry(hass, types.SimpleNamespace(
+                entry_id="e2", data={"vin": vin})))
         assert os.listdir(os.path.join(root, ".storage", "geely_connect_ex2")) == []
 
 
@@ -2124,11 +2063,11 @@ def test_removal_keeps_a_key_directory_another_entry_still_uses():
         os.makedirs(vin_dir)
         open(os.path.join(vin_dir, "key.pem"), "w").write("KEY")
         moved = types.SimpleNamespace(
-            entry_id="e1", data={"vin": FAKE_VIN, "platform": "zeekr"})
+            entry_id="e1", data={"vin": FAKE_VIN, "platform": "legacy_migrated"})
         migrated_legacy = types.SimpleNamespace(
             entry_id="e4", data={
                 "vin": "OTHERVIN03",
-                "platform": "zeekr",
+                "platform": "legacy_migrated",
                 "legacy_cert_paths": [{"vin": FAKE_VIN}],
             })
         unrelated = types.SimpleNamespace(entry_id="e9", data={"vin": "OTHERVIN01"})
@@ -2144,8 +2083,7 @@ def test_removal_keeps_a_key_directory_another_entry_still_uses():
                     "key_path": os.path.join(vin_dir, "key.pem")})):
             for removed in (moved, migrated_legacy):
                 hass.config_entries.entries = [removed, unrelated, sibling]
-                with _Patched(m, ir=_ir_module()):
-                    asyncio.run(m.async_remove_entry(hass, removed))
+                asyncio.run(m.async_remove_entry(hass, removed))
                 assert os.path.exists(os.path.join(vin_dir, "key.pem")), (
                     removed.entry_id, sibling.entry_id)
         # Reverse direction: when the original active owner is removed and the
@@ -2157,8 +2095,7 @@ def test_removal_keeps_a_key_directory_another_entry_still_uses():
                 "cert_path": os.path.join(vin_dir, "cert.pem"),
             })
         hass.config_entries.entries = [active_owner, unrelated, migrated_legacy]
-        with _Patched(m, ir=_ir_module()):
-            asyncio.run(m.async_remove_entry(hass, active_owner))
+        asyncio.run(m.async_remove_entry(hass, active_owner))
         assert not os.path.exists(vin_dir)
 
 
@@ -2174,9 +2111,9 @@ def test_removal_stays_quiet_for_shared_absent_dir_and_bad_sibling_refs():
         hass.config = types.SimpleNamespace(
             path=lambda *p: os.path.join(root, *p))
         e1 = types.SimpleNamespace(
-            entry_id="e1", data={"vin": FAKE_VIN, "platform": "zeekr"})
+            entry_id="e1", data={"vin": FAKE_VIN, "platform": "legacy_migrated"})
         e2 = types.SimpleNamespace(
-            entry_id="e2", data={"vin": FAKE_VIN, "platform": "zeekr"})
+            entry_id="e2", data={"vin": FAKE_VIN, "platform": "legacy_migrated"})
         bad_sibling = types.SimpleNamespace(
             entry_id="e3", data={
                 "vin": "OTHERVIN01",
@@ -2184,7 +2121,7 @@ def test_removal_stays_quiet_for_shared_absent_dir_and_bad_sibling_refs():
                 "key_path": os.path.join(root, "outside", "OTHERVIN01", "key.pem"),
             })
         hass.config_entries.entries = [e1, e2, bad_sibling]
-        with _Patched(m, ir=_ir_module()), \
+        with \
                 patch.object(m._LOGGER, "info") as info, \
                 patch.object(m._LOGGER, "warning") as warning, \
                 patch.object(helpers._LOGGER, "warning") as helper_warning:
@@ -2714,13 +2651,12 @@ def test_a_failed_poll_quotes_the_gateway_and_outside_errors_without_the_session
 
 _ANSWERS = {"resp", "sc", "st", "state_resp", "login_resp"}
 # Every module is held to the platforms' rules but these: __init__.py (on its
-# own, in the test after next), the clients (api, zeekr_client, zeekr_adapter
-# - they are the scrub), and two that word their errors apart: the captcha
-# solver the config flow drives (it is sent nothing of the account, and logs
-# nothing) and the card registration (Home Assistant's own errors, no request
-# text). A module added later is held to them unless it is named here.
-_NOT_PLATFORM = {"__init__.py", "api.py", "zeekr_client.py", "zeekr_adapter.py",
-                 "geetest_solver.py", "cards.py"}
+# own, in the test after next), api.py (it is the scrub), and two that word
+# their errors apart: the captcha solver the config flow drives (it is sent
+# nothing of the account, and logs nothing) and the card registration (Home
+# Assistant's own errors, no request text). A module added later is held to
+# them unless it is named here.
+_NOT_PLATFORM = {"__init__.py", "api.py", "geetest_solver.py", "cards.py"}
 
 
 def _platform_modules():
@@ -2805,21 +2741,10 @@ def _quote_rule_breaks(module, strict=False, src=None):
             return fn is not None and fn.name == "async_remove_entry"
         return False
 
-    # call_name() is trusted as the client's own only: imported under that
-    # name from .zeekr_client, and bound nowhere else in the module.
-    bound = [n for name, n in _bindings(tree) if name in ("call_name", "*")]
-    clients_call_name = (
-        len(bound) == 1 and isinstance(bound[0], ast.alias)
-        and bound[0].name == "call_name" and bound[0].asname is None
-        and isinstance(parents.get(bound[0]), ast.ImportFrom)
-        and parents[bound[0]].module == "zeekr_client" and parents[bound[0]].level == 1)
-
     def read_safely(node):
         """An error read for its shape, its truth or its cause, or quoted
-        through a scrub. Shape includes the name the client's named_call()
-        gave the call it was raised in - call_name(e), the client's own,
-        returns one of its CALL_* constants, never the error's words - and
-        an HTTP status compared, never quoted."""
+        through a scrub. Shape includes an HTTP status compared, never
+        quoted."""
         p = parents.get(node)
         if isinstance(p, ast.Raise) and p.cause is node:
             return True
@@ -2827,10 +2752,6 @@ def _quote_rule_breaks(module, strict=False, src=None):
             return True
         if (isinstance(p, ast.Attribute) and p.attr == "status"
                 and isinstance(parents.get(p), ast.Compare)):
-            return True
-        if (clients_call_name and isinstance(p, ast.Call)
-                and isinstance(p.func, ast.Name) and p.func.id == "call_name"
-                and len(p.args) == 1 and p.args[0] is node and not p.keywords):
             return True
         if not strict and isinstance(p, ast.Assign) and all(   # the retry's
                 isinstance(t, ast.Name) and t.id == "last_exc" for t in p.targets):
@@ -3045,31 +2966,6 @@ def test_the_platform_rules_flag_each_shape_they_name():
                            "    _LOGGER.warning('%s', e.status)",
         "a status passed on": "try:\n    a()\nexcept Exception as e:\n"
                               "    status = e.status",
-        "a call_name of its own": "from .zeekr_client import call_name\n"
-                                  "def call_name(x):\n    return str(x)\n"
-                                  "try:\n    a()\nexcept Exception as e:\n"
-                                  "    _LOGGER.warning('%s', call_name(e))",
-        "a call_name from elsewhere": "from .helpers import words as call_name\n"
-                                      "try:\n    a()\nexcept Exception as e:\n"
-                                      "    _LOGGER.warning('%s', call_name(e))",
-        "a call_name of another module": "from .helpers import call_name\n"
-                                         "try:\n    a()\nexcept Exception as e:\n"
-                                         "    _LOGGER.warning('%s', call_name(e))",
-        "a call_name rebound": "from .zeekr_client import call_name\ncall_name = str\n"
-                               "try:\n    a()\nexcept Exception as e:\n"
-                               "    _LOGGER.warning('%s', call_name(e))",
-        "a call_name captured": "from .zeekr_client import call_name\n"
-                                "match str:\n    case call_name:\n        pass\n"
-                                "try:\n    a()\nexcept Exception as e:\n"
-                                "    _LOGGER.warning('%s', call_name(e))",
-        "a call_name not imported": "try:\n    a()\nexcept Exception as e:\n"
-                                    "    _LOGGER.warning('%s', call_name(e))",
-        "a call_name of another object": "from .zeekr_client import call_name\n"
-                                         "try:\n    a()\nexcept Exception as e:\n"
-                                         "    _LOGGER.warning('%s', api.call_name(e))",
-        "a call_name given more": "from .zeekr_client import call_name\n"
-                                  "try:\n    a()\nexcept Exception as e:\n"
-                                  "    _LOGGER.warning('%s', call_name(x, e))",
     }
     allowed = {
         "the scrub": "try:\n    a()\nexcept Exception as e:\n"
@@ -3088,9 +2984,6 @@ def test_the_platform_rules_flag_each_shape_they_name():
         "the last error scrubbed": "def f(c, api):\n    err = c.last_exception\n"
                                    "    raise X(api.without_secrets(err) if err else 'x')",
         "an answer scrubbed": "_LOGGER.debug('%s', api.without_secrets(redact(resp)))",
-        "the call's name": "from .zeekr_client import call_name\n"
-                           "try:\n    a()\nexcept Exception as e:\n"
-                           "    _LOGGER.warning('at %s', call_name(e))",
         "a status compared": "try:\n    a()\nexcept Exception as e:\n"
                              "    k = 'x' if isinstance(e, E) and e.status == 401 else 'y'",
     }

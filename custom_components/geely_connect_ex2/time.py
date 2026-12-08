@@ -159,8 +159,8 @@ class GeelyScheduledChargingTime(CoordinatorEntity, TimeEntity):
         # its old window a minute later (#123). It goes out as before until a
         # second car on that route shows the same.
         command = "start" if self._is_on(_truthy(sched.get("bcCycleActive"))) else "stop"
-        # A new platform car keeps a window only when it comes with `start`
-        # (zeekr_adapter.stores_window_only_with_start): refused here, where a
+        # A client that keeps a window only when it comes with `start`
+        # (stores_window_only_with_start): refused here, where a
         # change can be told from the switch re-sending what it read.
         if command == "stop" and getattr(self._api, "stores_window_only_with_start", False):
             raise HomeAssistantError(

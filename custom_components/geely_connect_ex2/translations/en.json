@@ -1,13 +1,6 @@
 {
   "config": {
     "step": {
-      "platform": {
-        "title": "Which Geely backend?",
-        "description": "Pick the platform your account is on.\n\nExisting backend: the current Geely Global integration (email + code, per-device certificate).\n\nNew Geely EM platform: the backend behind the new Geely EM app (email + password, Zeekr cloud) - experimental. Complete the app's setup on your phone first.",
-        "data": {
-          "platform": "Platform"
-        }
-      },
       "user": {
         "title": "Geely Connect",
         "description": "Unofficial community integration - not affiliated with Geely. Pick the backend your account uses (default: the existing Geely backend, email + code). Accounts on the new Geely EM app platform (email + password, experimental) pick that option instead - complete the app's setup on your phone first.\n\nPolling mode decides how often the car is contacted. Geely allows one session per account, so every poll briefly signs the phone app out - pick Manual if that bothers you.",
@@ -32,32 +25,11 @@
         "data": {
           "vin": "Vehicle"
         }
-      },
-      "zeekr_login": {
-        "title": "Geely EM platform (new app)",
-        "description": "Experimental: the new-platform backend is still being verified on real cars, so treat it as beta.\n\nEnter the email and password you use with the new Geely app. If you have not done so yet, open the new Geely app on your phone first and complete the setup there (the app will walk you through setting a password and linking your vehicle). This integration logs in with email + password only.\n\nStoring the password lets the session renew itself automatically (as the app does). It is your Geely account password: it is redacted from logs and diagnostics, and encrypted at rest if you add a 'geely_password_key' to secrets.yaml (otherwise it is stored in plain text in Home Assistant's storage). Uncheck to re-authenticate manually about every 2 days instead.",
-        "data": {
-          "email": "Email",
-          "password": "Password",
-          "country_code": "Country",
-          "pressure_unit": "Tire pressure unit",
-          "poll_mode": "Polling mode",
-          "store_password": "Store my password so the session renews automatically",
-          "zeekr_region": "New-app server region"
-        }
-      },
-      "zeekr_pick": {
-        "title": "Pick a vehicle",
-        "description": "Pick the vehicle this entry should use. During re-authentication or reconfiguration, confirm the vehicle before switching to a different VIN.",
-        "data": {
-          "vin": "Vehicle"
-        }
       }
     },
     "error": {
       "send_code_failed": "Failed to send the email code. Try again in a minute.",
       "captcha_unreachable": "Home Assistant could not reach Geely's captcha server (captcha4.geely.com). Setup runs from the Home Assistant machine, and this host is in mainland China - check that your network or DNS is not blocking it (Pi-hole/AdGuard blocklists, router geo-filters), then try again.",
-      "network_unreachable": "Home Assistant could not reach the Geely EM platform (zeekrlife.com). Check the network and try again.",
       "invalid_code": "That code wasn't accepted. It may have expired (codes are single-use).",
       "invalid_credentials": "That email or password wasn't accepted. If your account is new to the new Geely app, open the app on your phone first and complete the setup there (it sets your password and links your vehicle), then try again.",
       "no_vehicles": "Login succeeded but no vehicles were found on this account. Open the new Geely app on your phone and make sure your vehicle is linked there, then try again.",
@@ -86,16 +58,9 @@
           "pressure_unit": "Tire pressure unit",
           "full_exposure": "Expose every raw field (adds ~180 diagnostic entities)",
           "battery_capacity_kwh": "Usable battery capacity (kWh) - 0 keeps Range At Full Charge on the car's own estimate",
-          "exterior_temp_offset": "Exterior temperature offset (°C) - degrees added to Exterior Temperature, 0 by default",
-          "zeekr_enc_vin": "Vehicle token for the new platform (x-vin) - advanced. Usually derived automatically at setup; set this only to override it, or if your app build is not yet known"
+          "exterior_temp_offset": "Exterior temperature offset (°C) - degrees added to Exterior Temperature, 0 by default"
         }
       }
-    }
-  },
-  "issues": {
-    "x_vin_missing": {
-      "title": "{name}: the new-platform vehicle token could not be derived",
-      "description": "This entry uses the new Geely EM platform, and no app build this integration knows produced a vehicle token (the x-vin) that the gateway accepted for this car. Until it has one, the new-gateway status read stays off.\n\nOpen **Configure** on the Geely Connect entry and paste the token from your phone into **Vehicle token for the new platform (x-vin)**. The derivation is retried at every start, so a release that adds your app build clears this by itself."
     }
   },
   "services": {

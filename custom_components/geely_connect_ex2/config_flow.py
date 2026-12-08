@@ -186,9 +186,7 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._offered: dict[str, dict] = {}
         self._idfa: str | None = None
         self._idfv: str | None = None
-        # Zeekr-platform flow state.
         self._platform_default: str | None = None
-        # verify a derived x-vin against the gateway before storing it.
         # Set when this flow is a re-auth. We update the existing entry's
         # token instead of creating a new one in that case.
         self._reauth_entry: config_entries.ConfigEntry | None = None
@@ -199,16 +197,12 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         The form shows a translation key, never the text, so the log is
         where a value could go: the address and the one-time code a sign-in
-        sends, the session token and user id the original platform's login
-        hands back, the install fingerprint each of its calls carries, the
-        VINs the garage listed and the VIN of the entry being
-        re-authenticated - its car may be in neither garage the flow read -
-        and the new platform's session tokens with what its logged-in
-        client hides itself. The VINs in any case (AnyCase): the flow takes
-        one that differs only in letter case for the same car. Not that
-        platform's password: it goes out RSA-encrypted, so no answer can
-        repeat it, and masking it wherever it stood in other words would
-        point at a password that is a common word."""
+        sends, the session token and user id the login hands back, the
+        install fingerprint each of its calls carries, the VINs the garage
+        listed and the VIN of the entry being re-authenticated - its car
+        may be in neither garage the flow read. The VINs in any case
+        (AnyCase): the flow takes one that differs only in letter case for
+        the same car."""
         entry_vin = (self._reauth_entry.data.get(CONF_VIN)
                      if self._reauth_entry is not None else None)
         vins = [geely_api.AnyCase(vin) for vin in (*self._vins, entry_vin) if vin]
@@ -220,18 +214,11 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # ---- Step 0: which backend? ----
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """HA entry point for a brand-new entry.
-
-        The legacy backend remains the default; the form carries a platform
-        field (see async_step_legacy) so accounts on the new Geely EM app
-        platform can route to the zeekr flow without leaving setup.
-        """
+        """HA entry point for a brand-new entry."""
         return await self.async_step_legacy(user_input)
 
     async def async_step_platform(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Backend picker (Reconfigure): an existing entry's platform is
-        already known, but a legacy entry can be migrated to the new platform
-        in place (the zeekr reauth branch re-stamps the entry)."""
+        """Backend picker (Reconfigure)."""
         if user_input is not None:
             return await self.async_step_legacy()
         return self.async_show_form(
@@ -562,35 +549,15 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="reauth_account_mismatch")
 
             new_data = dict(self._reauth_entry.data)
-            # Absent CONF_PLATFORM means legacy, so a legacy->legacy reauth
-            # never needs to stamp it. But an entry that was on the NEW platform
-            # can be reconfigured back to legacy through the shared picker, and
-            # then its zeekr marker + session keys must go - otherwise __init__
-            # would keep routing the entry to the new backend and silently
-            # ignore the legacy credentials just obtained (a hybrid entry, the
-            # mirror image of the one the zeekr branch guards against).
             new_data[CONF_CIDPSSO_TOKEN] = self._cidpsso_token
             new_data[CONF_USER_ID] = self._user_id
             new_data[CONF_DEVICE_IDFA] = self._idfa
             new_data[CONF_DEVICE_IDFV] = self._idfv
-            # An entry returning from the new platform arrives without the
-            # legacy half - the zeekr branch below drops it - and a refreshed
-            # token cannot set up an entry that has no device id, no region and
-            # no client certificate. Writing one anyway is what left an owner
-            # with `KeyError: 'device_id'` on every reload and no way back
-            # except restoring the whole instance from a backup (#81). A
-            # legacy->legacy re-auth still keeps its own credentials and skips
-            # this: the check is for what is missing, not for where the entry
-            # has been.
-            # Region is deliberately not in this list: entries created before
-            # regions were tracked carry none and resolve to EU, which is the
-            # backend they were provisioned against. Re-provisioning those
-            # would be a behaviour change for working installs.
             if any(not new_data.get(k) for k in (
                     CONF_DEVICE_ID, CONF_CERT_PATH, CONF_KEY_PATH)):
                 _LOGGER.info(
-                    "this entry has no credentials for the original backend "
-                    "(it was on the new platform); provisioning them again")
+                    "this entry has no credentials for the Geely backend; "
+                    "provisioning them again")
                 try:
                     new_data.update(await self._provision_legacy(vin, vehicle))
                 except _LegacyProvisionError as e:
@@ -636,7 +603,6 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
-    # ---- Zeekr platform (new Geely EM app backend) ---------------------------
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> FlowResult:
         """HA enters this step when the coordinator raises ConfigEntryAuthFailed."""
         self._reauth_entry = self.hass.config_entries.async_get_entry(
@@ -645,12 +611,7 @@ class GeelyIntlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_legacy()
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Reconfigure button on an errored entry (HA 2024.7+).
-
-        Shows the backend picker (async_step_platform) so a legacy entry can
-        be MIGRATED to the new platform in place (the zeekr reauth branch
-        re-stamps the entry); the entry's current platform is the default.
-        """
+        """Reconfigure button on an errored entry (HA 2024.7+)."""
         entry_id = self.context.get("entry_id")
         entry = self.hass.config_entries.async_get_entry(entry_id) if entry_id else None
         if entry is None:

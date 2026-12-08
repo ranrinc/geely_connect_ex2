@@ -156,28 +156,6 @@ def test_the_login_account_and_an_authorization_header_are_covered():
     assert EMAIL not in str(out) and TOKEN not in str(out)
 
 
-def test_zeekr_platform_secrets_are_masked_but_the_expiry_stays_readable():
-    # Forward-support for the new EM platform (#33): the entry stores the
-    # account password and three session tokens - one of which (the HF JWT)
-    # authorises control, not just status - so a diagnostics download must
-    # never surface them. The HF expiry is a timestamp and must stay visible.
-    out = api.redact({
-        "zeekr_access_token": TOKEN, "zeekr_refresh_token": TOKEN,
-        "zeekr_hf_token": TOKEN, "zeekr_password": "MyReal-Passw0rd!",
-        # The per-vehicle x-vin token: with a session it addresses AND controls
-        # the car, so it is a capability secret and must be masked like the rest.
-        "zeekr_enc_vin": "b2FzZGtqYXNkb2lqYXNkb2lqYXNkMTIzNDU2Nzg=",
-        "zeekr_hf_expiry": 1786000000, "platform": "zeekr",
-    })
-    for k in ("zeekr_access_token", "zeekr_refresh_token", "zeekr_hf_token",
-              "zeekr_password", "zeekr_enc_vin"):
-        assert out[k] == "***redacted***", f"{k} survived as {out[k]!r}"
-    assert TOKEN not in json.dumps(out)
-    assert "b2FzZGtq" not in json.dumps(out), "the x-vin token leaked"
-    assert out["zeekr_hf_expiry"] == 1786000000  # not a secret
-    assert out["platform"] == "zeekr"
-
-
 def test_control_parameter_names_stay_readable():
     # "key" is a secret in provisioning but a parameter NAME in control calls.
     # Masking it made the command logs useless, which is a real regression.
@@ -252,11 +230,11 @@ def test_a_vin_passed_as_a_parameter_pair_keeps_only_its_tail():
 
 
 def test_a_vin_under_each_spelling_a_vehicle_record_uses_keeps_only_its_tail():
-    """zeekr_client.vehicle_vin() reads a vehicle record's VIN under
-    vehicleVin, vinCode and tboxVin as well as vin, and redact() knew only
-    the last: a record quoted under another spelling - another car in the
-    same garage, which no value pass knows - kept its whole VIN. Both
-    passes of a report know all five spellings vehicle_vin() reads."""
+    """Vehicle records may carry a VIN under vehicleVin, vinCode and
+    tboxVin as well as vin, and redact() knew only the last: a record
+    quoted under another spelling - another car in the same garage, which
+    no value pass knows - kept its whole VIN. Both passes of a report know
+    all five spellings."""
     for k in ("VIN", "vehicleVin", "vinCode", "tboxVin"):
         got = api.redact({k: FAKE_VIN, "nickname": "car"})
         assert got == {k: f"...{FAKE_VIN[-4:]}", "nickname": "car"}, got
@@ -302,9 +280,7 @@ def test_a_pair_shaped_dict_with_extra_fields_is_still_handled():
 # new CONF_* constant fails the first test below until it is put on one side,
 # and one put on the hiding side fails the next two until both passes mask it.
 _A_REPORT_MAY_SHOW = {
-    "country_code", "region", "platform", "zeekr_region",
-    "zeekr_hf_expiry",        # a timestamp, kept readable on purpose
-    "store_password",         # the yes/no choice, not the password
+    "country_code", "region", "platform",
     "vehicle_nickname", "vehicle_series", "vehicle_model_code",
     "vehicle_color", "vehicle_power_type",
     "pressure_unit", "poll_mode", "full_exposure",
@@ -313,8 +289,6 @@ _A_REPORT_MAY_SHOW = {
 _A_REPORT_MUST_HIDE = {
     "email", "user_id", "vin", "device_id", "device_idfa", "device_idfv",
     "cert_path", "key_path", "legacy_cert_paths", "cidpsso_token",
-    "zeekr_access_token", "zeekr_refresh_token", "zeekr_hf_token",
-    "zeekr_password", "zeekr_enc_vin",
 }
 # The report's literal list also drops coordinates, which redact() has never
 # masked; they are left out of the comparison between the two.

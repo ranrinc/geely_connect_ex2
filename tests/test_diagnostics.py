@@ -461,7 +461,7 @@ def test_the_old_platform_refresh_token_is_on_the_literal_list_too():
     from conftest import PKG
     src = io.open(os.path.join(PKG, "diagnostics.py"), encoding="utf-8").read()
     diag = load("diagnostics")
-    assert {"refresh_token", "refreshToken", "zeekr_refresh_token"} <= diag._REDACT
+    assert {"refresh_token", "refreshToken"} <= diag._REDACT
     assert '"refresh_token", "refreshToken",' in src
 
 
@@ -752,8 +752,8 @@ def test_every_string_in_the_report_is_cleared_of_what_the_entry_holds():
             "user_id": user_id, "device_idfa": idfa,
             "eu_app_keys": [{"eu": hmac}], "appSecret": app_secret,
             "latitude": latitude,
-            "zeekr_password": "network", "poll_mode": "manual"})
-        options = MappingProxyType({"zeekr_enc_vin": x_vin})
+            "password": "network", "poll_mode": "manual"})
+        options = MappingProxyType({"x-vin": x_vin})
 
     class Hass:
         data = {"geely_connect_ex2": {"e1": {

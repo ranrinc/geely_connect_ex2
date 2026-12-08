@@ -39,14 +39,7 @@ _REDACT = {
     "cert_path", "key_path", "legacy_cert_paths", "user_id", "userId", "vin", "device_id",
     "device_idfa", "device_idfv", "email",
     "latitude", "longitude", "lat", "lon", "lng",
-    # New Geely EM (Zeekr) platform, forward-support for #33: the account
-    # password and session tokens the entry stores. redact() (the first pass)
-    # already masks these by their normalised name, so this is the belt to
-    # that pass's braces - the two lists exist precisely so neither is the
-    # single point that has to be right. `zeekr_hf_expiry` is a timestamp and
-    # stays visible on purpose.
-    "zeekr_access_token", "zeekr_refresh_token", "zeekr_hf_token", "zeekr_password",
-    # The old platform's session exchange also returns a refresh token (#101).
+    # The session exchange also returns a refresh token (#101).
     # Nothing stores it yet; a build that does, under either spelling, must
     # not find this list a step behind redact()'s normalised match.
     "refresh_token", "refreshToken",
@@ -57,15 +50,11 @@ _REDACT = {
     # keep beside that session's tokens - and still keeps after going back to
     # a version that does not store it. Both spellings, as for the tokens.
     "session_user_id", "sessionUserId",
-    # The other spellings a vehicle record may carry its VIN under
-    # (zeekr_client.vehicle_vin). redact() masks them by normalised name.
+    # Alternative spellings a vehicle record may carry its VIN under.
+    # redact() masks them by normalised name.
     "VIN", "vehicleVin", "vinCode", "tboxVin",
-    # The new platform's per-vehicle x-vin token - a capability secret that
-    # addresses and controls the car. redact() (the first pass) already masks
-    # it by normalised name; this is the belt to that pass's braces.
-    "zeekr_enc_vin",
-    # The same token under its header's name, and two spellings a body might
-    # use for it. redact() masks these in any case and with any separator.
+    # Per-vehicle x-vin header name and two spellings a body might use for it.
+    # redact() masks these in any case and with any separator.
     "x-vin", "xVin", "encVin",
     "hmac_access_key", "hmac_secret", "snc_secret", "vin_key", "vin_iv",
     "vin_key_hex", "vin_iv_hex", "eu_app_keys",
@@ -263,13 +252,10 @@ async def _charge_server(hass: HomeAssistant, entry: ConfigEntry, api: Any,
     error is the finding - so nothing here raises, and a slot that times out
     does not cost the report the slots already read.
 
-    An EM (Zeekr) entry without a vehicle token has no such endpoint. Its
-    adapter carries the method and says it does not serve it - asked
-    anyway, every slot came back as a NotImplementedError row that read
-    like seven failures. With a token the sweep runs: the schedule slots
-    answer from the gateway's charge-manage service and the rest say they
-    are not mapped (#114). An entry that failed setup before building a
-    client has no method at all.
+    An adapter that does not serve charge_server says so via api_serves -
+    asked anyway, every slot came back as a NotImplementedError row that read
+    like seven failures. An entry that failed setup before building a client
+    has no method at all.
 
     An error's text is masked before the row is cut short - a cut through a
     value leaves a prefix no mask can match - with every value read so far

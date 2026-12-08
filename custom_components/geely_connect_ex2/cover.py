@@ -1,6 +1,6 @@
 """Cover entities: sunshade (sun-curtain) and all windows.
 
-Service `RWS_2` with `target=sunshade|window` - same on Geely / Zeekr. A car
+Service `RWS_2` with `target=sunshade|window`. A car
 whose catalogue speaks the 1.0 scheme (an E2, #72) moves its windows with `RWS`
 and `rws` instead: start `window` to open, stop `all` to close.
 
